@@ -28,12 +28,17 @@ private final class DismissBackdropPanel: NSPanel {
     }
 }
 
+final class PopoverAnchorState: ObservableObject {
+    @Published var arrowX: CGFloat = 184
+}
+
 @main
 final class AuraEQApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var controlPanel: KeyablePanel?
     private var backdropPanels: [DismissBackdropPanel] = []
     private var isPanelOpen = false
+    private let anchorState = PopoverAnchorState()
 
     static func main() {
         let app = NSApplication.shared
@@ -188,7 +193,7 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         }
         self.statusItem = item
 
-        let panelSize = NSSize(width: 368, height: 590)
+        let panelSize = NSSize(width: 368, height: 600)
         let panel = KeyablePanel(
             contentRect: NSRect(origin: .zero, size: panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -206,6 +211,7 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
 
         let hosting = NSHostingController(
             rootView: MenuBarPopoverView(
+                anchor: anchorState,
                 onClose: { [weak self] in self?.closePopover() },
                 onQuit: {
                     MainActor.assumeIsolated {
@@ -217,8 +223,7 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
             )
         )
         hosting.view.wantsLayer = true
-        hosting.view.layer?.cornerRadius = 14
-        hosting.view.layer?.masksToBounds = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentViewController = hosting
         self.controlPanel = panel
     }
@@ -241,7 +246,8 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         let pw = panel.frame.width
         let ph = panel.frame.height
         let x = max(vis.minX + 8, min(vis.maxX - pw - 8, btnRect.midX - pw * 0.5))
-        let y = min(btnRect.minY - ph - 6, vis.maxY - ph - 6)
+        let y = min(btnRect.minY - ph - 2, vis.maxY - ph - 2)
+        anchorState.arrowX = max(28, min(pw - 28, btnRect.midX - x))
         panel.setFrameOrigin(NSPoint(x: x, y: y))
 
         // Show invisible click-swallowing backdrops across all screens right below the panel (and below the menu bar)
