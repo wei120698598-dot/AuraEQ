@@ -15,10 +15,128 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let idx = CommandLine.arguments.firstIndex(of: "--demo-showcase") {
+            let outDir = idx + 1 < CommandLine.arguments.count
+                ? CommandLine.arguments[idx + 1]
+                : "/tmp/auraeq_demo"
+            runDemoShowcase(outputDir: outDir)
+            return
+        }
         setupStatusBarAndPopover()
         DesktopWallpaperManager.shared.start()
         if ConfigStore.shared.config.enabled {
             AudioTapEngine.shared.start()
+        }
+    }
+
+    private func runDemoShowcase(outputDir outDir: String) {
+        try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        let w: CGFloat = 1280
+        let h: CGFloat = 720
+        let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin = NSPoint(
+            x: screenFrame.origin.x + (screenFrame.width - w) * 0.5,
+            y: screenFrame.origin.y + (screenFrame.height - h) * 0.5
+        )
+        let rect = NSRect(origin: origin, size: NSSize(width: w, height: h))
+        let win = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.level = .floating
+        win.isOpaque = true
+        win.backgroundColor = .black
+        win.hasShadow = true
+
+        let container = NSView(frame: NSRect(origin: .zero, size: rect.size))
+        container.wantsLayer = true
+        let metalView = MetalWallpaperView(frame: container.bounds)
+        let overlayView = VisualizerOverlayView(frame: container.bounds)
+        container.addSubview(metalView)
+        container.addSubview(overlayView)
+        win.contentView = container
+        win.makeKeyAndOrderFront(nil)
+
+        // Save original config so demo never mutates user settings
+        let savedCfg = ConfigStore.shared.config
+        let start = CACurrentMediaTime()
+        var lastT = start
+        var lastPhase = -1
+
+        // Convert AppKit bottom-left rect to screencapture top-left screen coordinates
+        let scX = Int(rect.origin.x)
+        let scY = Int(screenFrame.height - (rect.origin.y + rect.height))
+        let movPath = "\(outDir)/demo.mov"
+        let scProc = Process()
+        scProc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        scProc.arguments = ["-x", "-V", "9", "-R", "\(scX),\(scY),\(Int(w)),\(Int(h))", movPath]
+        try? scProc.run()
+
+        let scenes: [(WallpaperPreset, VisualizerStyle, ColorTheme, LyricStyle, String, String, String)] = [
+            (.alpine, .bars, .cyber, .particle, "星海随节拍倾泻在桌面之上", "AuraEQ · Native Metal 5K", "preview-nebula.png"),
+            (.blackhole, .orbit, .sunset, .neon, "引力光环与重低音同频共振", "AuraEQ · Blackhole × Orbit", "preview-blackhole.png"),
+            (.tunnel, .galaxy, .cyber, .wavetext, "穿越超光速声波星系隧道", "AuraEQ · Tunnel × Galaxy", "preview-tunnel.png"),
+        ]
+        var captured = Set<Int>()
+
+        Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { timer in
+            let now = CACurrentMediaTime()
+            let elapsed = now - start
+            let dt = Float(min(0.05, max(0.001, now - lastT)))
+            lastT = now
+
+            if elapsed >= 9.4 {
+                timer.invalidate()
+                scProc.waitUntilExit()
+                ConfigStore.shared.config = savedCfg
+                NSApp.terminate(nil)
+                return
+            }
+
+            let phase = min(2, Int(elapsed / 3.0))
+            if phase != lastPhase {
+                lastPhase = phase
+                let s = scenes[phase]
+                ConfigStore.shared.config.enabled = true
+                ConfigStore.shared.config.wallpaperPreset = s.0
+                ConfigStore.shared.config.style = s.1
+                ConfigStore.shared.config.colorTheme = s.2
+                ConfigStore.shared.config.lyricStyle = s.3
+                ConfigStore.shared.config.showLyrics = true
+                ConfigStore.shared.config.bassGlow = 0.9
+                ConfigStore.shared.config.opacity = 0.96
+                overlayView.setLyric(text: s.4, prev: "", next: "", song: s.5)
+            }
+
+            // Synthesize lively 124 BPM musical spectrum + punchy beats for visual showcase
+            let beatPhase = fmod(elapsed * (124.0 / 60.0), 1.0)
+            let kick = Float(pow(max(0.0, 1.0 - beatPhase * 3.8), 2.2))
+            let beatTriggered = beatPhase < 0.035
+            var snap = AudioSnapshot()
+            for i in 0..<64 {
+                let nf = Float(i) / 63.0
+                let low = exp(-nf * 4.2) * (0.45 + kick * 0.55)
+                let mid = exp(-pow((nf - 0.38) * 4.5, 2)) * Float(0.38 + 0.32 * sin(elapsed * 5.2 + Double(i) * 0.45))
+                let hi = exp(-pow((nf - 0.74) * 5.0, 2)) * Float(0.26 + 0.25 * cos(elapsed * 8.4 + Double(i) * 0.7))
+                snap.bands[i] = min(1.0, max(0.04, low + mid + hi))
+            }
+            snap.bass = 0.42 + kick * 0.55
+            snap.mid = Float(0.45 + 0.2 * sin(elapsed * 3.5))
+            snap.treble = Float(0.35 + 0.2 * cos(elapsed * 6.0))
+            snap.beat = kick
+            snap.beatTriggered = beatTriggered
+            snap.activeFade = 1.0
+
+            metalView.currentSnapshot = snap
+            overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
+
+            // Capture a crisp still PNG 1.6s into each scene
+            let sceneLocal = elapsed - Double(phase) * 3.0
+            if sceneLocal > 1.6 && !captured.contains(phase) {
+                captured.insert(phase)
+                let pngPath = "\(outDir)/\(scenes[phase].6)"
+                let shot = Process()
+                shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                shot.arguments = ["-x", "-R", "\(scX),\(scY),\(Int(w)),\(Int(h))", pngPath]
+                try? shot.run()
+            }
         }
     }
 
