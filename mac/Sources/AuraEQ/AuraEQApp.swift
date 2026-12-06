@@ -159,7 +159,8 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         // Native macOS transient popover: auto-dismisses on outside click and NEVER switches Spaces!
         pop.behavior = .transient
         pop.animates = true
-        pop.contentSize = NSSize(width: 360, height: 560)
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.contentSize = NSSize(width: 368, height: 590)
         pop.contentViewController = NSHostingController(
             rootView: MenuBarPopoverView(
                 onClose: { [weak self] in self?.popover?.performClose(nil) },
