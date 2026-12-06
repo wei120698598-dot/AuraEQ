@@ -2,13 +2,9 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @ObservedObject var store = ConfigStore.shared
-    @ObservedObject var music = QQMusicService.shared
     @ObservedObject var audio = AudioTapEngine.shared
 
     @State private var selectedTab: Int = 0
-    @State private var searchText: String = ""
-    @State private var autostartEnabled: Bool = LaunchAgentManager.isEnabled()
-    @State private var surpriseIdx: Int = 0
 
     let onClose: () -> Void
     let onQuit: () -> Void
@@ -43,11 +39,16 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.plain)
             }
 
-            if selectedTab == 0 {
-                musicTab
-            } else {
-                visualTab
+            // Keep both tabs mounted in ZStack so switching tabs is instantaneous (0ms, zero view rebuild hitch)
+            ZStack {
+                MusicTabView(onClose: onClose)
+                    .opacity(selectedTab == 0 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 0)
+                VisualTabView()
+                    .opacity(selectedTab == 1 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 1)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider().overlay(Color.white.opacity(0.1))
 
@@ -82,9 +83,17 @@ struct MenuBarPopoverView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    // MARK: - Music Tab
-    private var musicTab: some View {
+// MARK: - Music Tab (Isolated so visual tab never re-renders on playback clock ticks)
+private struct MusicTabView: View {
+    @ObservedObject var music = QQMusicService.shared
+    @State private var searchText: String = ""
+    @State private var isDraggingSeek: Bool = false
+    @State private var dragSeekRatio: Double = 0
+    let onClose: () -> Void
+
+    var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
@@ -287,23 +296,51 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Spacer()
-                    Text("\(fmtTime(music.currentTime)) / \(fmtTime(music.duration))")
+                    let displayTime = isDraggingSeek ? (dragSeekRatio * music.duration) : music.currentTime
+                    Text("\(fmtTime(displayTime)) / \(fmtTime(music.duration))")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.45))
                 }
 
                 GeometryReader { geo in
-                    let pct = music.duration > 0 ? min(1, max(0, music.currentTime / music.duration)) : 0
+                    let livePct = music.duration > 0 ? min(1, max(0, music.currentTime / music.duration)) : 0
+                    let pct = isDraggingSeek ? dragSeekRatio : livePct
+                    let trackW = max(1, geo.size.width)
+                    let thumbSize: CGFloat = isDraggingSeek ? 11 : 8
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.16)).frame(height: 3.5)
-                        Capsule().fill(Color.white).frame(width: geo.size.width * pct, height: 3.5)
+                        Capsule()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(height: isDraggingSeek ? 4.5 : 3.5)
+                        Capsule()
+                            .fill(Color.white)
+                            .frame(width: trackW * pct, height: isDraggingSeek ? 4.5 : 3.5)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: thumbSize, height: thumbSize)
+                            .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                            .offset(x: max(0, min(trackW - thumbSize, trackW * pct - thumbSize * 0.5)))
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
-                    .onTapGesture { loc in
-                        music.seek(to: Double(loc.x / max(1, geo.size.width)))
-                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard music.duration > 0 else { return }
+                                isDraggingSeek = true
+                                dragSeekRatio = min(1, max(0, Double(value.location.x / trackW)))
+                            }
+                            .onEnded { value in
+                                guard music.duration > 0 else {
+                                    isDraggingSeek = false
+                                    return
+                                }
+                                let finalRatio = min(1, max(0, Double(value.location.x / trackW)))
+                                music.seek(to: finalRatio)
+                                isDraggingSeek = false
+                            }
+                    )
                 }
-                .frame(height: 8)
+                .frame(height: 16)
 
                 HStack(spacing: 8) {
                     Button {
@@ -364,8 +401,20 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Visuals Tab (Restored Smoked-Glass Cards + Shader Thumbnails + Palette Dots)
-    private var visualTab: some View {
+    private func fmtTime(_ sec: Double) -> String {
+        guard sec.isFinite && sec >= 0 else { return "00:00" }
+        let s = Int(sec)
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+}
+
+// MARK: - Visuals Tab (Isolated from QQMusicService clock ticks)
+private struct VisualTabView: View {
+    @ObservedObject var store = ConfigStore.shared
+    @State private var autostartEnabled: Bool = LaunchAgentManager.isEnabled()
+    @State private var surpriseIdx: Int = 0
+
+    var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 9) {
                 groupCard(title: "频谱样式", trailing: AnyView(
@@ -566,11 +615,5 @@ struct MenuBarPopoverView: View {
         store.config.style = c.1
         store.config.colorTheme = c.2
         store.config.lyricStyle = c.3
-    }
-
-    private func fmtTime(_ sec: Double) -> String {
-        guard sec.isFinite && sec > 0 else { return "00:00" }
-        let s = Int(sec)
-        return String(format: "%02d:%02d", s / 60, s % 60)
     }
 }
