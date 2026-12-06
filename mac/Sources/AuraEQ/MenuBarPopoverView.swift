@@ -145,11 +145,30 @@ struct MenuBarPopoverView: View {
                 Spacer()
             }
 
-            // Playlist chips
+            // Playlist chips (with Recently Played history chip first)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
+                    Button {
+                        music.selectHistoryView()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 10))
+                            Text("最近播放")
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: music.isViewingHistory ? .semibold : .medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        music.isViewingHistory ? Color.white.opacity(0.92) : Color.white.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .foregroundStyle(music.isViewingHistory ? Color(white: 0.08) : .white.opacity(0.75))
+
                     ForEach(music.playlists) { pl in
-                        let active = pl.id == music.activePlaylistId
+                        let active = !music.isViewingHistory && pl.id == music.activePlaylistId
                         Button(pl.name) {
                             Task { await music.selectPlaylist(pl) }
                         }
@@ -171,6 +190,15 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.48))
                 Spacer()
+                if music.isViewingHistory && !music.history.isEmpty {
+                    Button("清空") {
+                        music.clearHistory()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.trailing, 4)
+                }
                 if !music.queue.isEmpty {
                     Text(music.totalSongs > music.queue.count ? "\(music.queue.count) / \(music.totalSongs) 首" : "\(music.queue.count) 首")
                         .font(.system(size: 10.5))
@@ -181,18 +209,19 @@ struct MenuBarPopoverView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     if music.queue.isEmpty {
-                        Text(music.isLoadingList ? "正在加载…" : "选择歌单或搜索歌曲")
+                        Text(music.isLoadingList ? "正在加载…" : (music.isViewingHistory ? "暂无播放记录" : "选择歌单或搜索歌曲"))
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.38))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 36)
                     } else {
                         ForEach(Array(music.queue.enumerated()), id: \.offset) { idx, song in
-                            let isCurr = idx == music.currentIndex
+                            let isCurr = music.currentSong?.mid == song.mid
+                            let savedProg = music.isViewingHistory ? music.savedProgress(for: song.mid) : nil
                             Button {
                                 Task { await music.playIndex(idx) }
                             } label: {
-                                HStack(spacing: 10) {
+                                HStack(spacing: 8) {
                                     Text(isCurr ? "▶" : String(format: "%02d", idx + 1))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(isCurr ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white.opacity(0.35))
@@ -202,11 +231,16 @@ struct MenuBarPopoverView: View {
                                         .foregroundStyle(isCurr ? .white : .white.opacity(0.88))
                                         .lineLimit(1)
                                     Spacer()
+                                    if let prog = savedProg, prog.position > 5, (prog.duration <= 0 || prog.position < prog.duration - 8) {
+                                        Text(fmtTime(prog.position))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(Color(red: 0.37, green: 0.85, blue: 0.96).opacity(0.8))
+                                    }
                                     Text(song.singer)
                                         .font(.system(size: 11))
                                         .foregroundStyle(.white.opacity(0.44))
                                         .lineLimit(1)
-                                        .frame(maxWidth: 96, alignment: .trailing)
+                                        .frame(maxWidth: 88, alignment: .trailing)
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)

@@ -4,11 +4,29 @@ import AppKit
 import MediaPlayer
 import WebKit
 
-struct QqSong: Identifiable, Equatable {
+struct QqSong: Identifiable, Equatable, Codable {
     let mid: String
     let name: String
     let singer: String
     var id: String { mid }
+}
+
+struct PlayHistoryEntry: Identifiable, Equatable, Codable {
+    let song: QqSong
+    var lastPosition: Double
+    var duration: Double
+    var playedAt: TimeInterval
+    var id: String { song.mid }
+}
+
+struct PlaybackPersistence: Codable {
+    var history: [PlayHistoryEntry] = []
+    var lastSong: QqSong? = nil
+    var lastPosition: Double = 0
+    var lastDuration: Double = 0
+    var lastPlaylistId: String = ""
+    var volume: Float = 0.8
+    var playMode: PlayMode = .list
 }
 
 struct QqPlaylist: Identifiable, Equatable {
@@ -22,7 +40,7 @@ struct LrcLine {
     let text: String
 }
 
-enum PlayMode {
+enum PlayMode: String, Codable {
     case list, shuffle, single
     var next: PlayMode {
         switch self {
@@ -60,20 +78,33 @@ final class QQMusicService: ObservableObject {
     @Published var isLoadingList: Bool = false
 
     @Published var currentIndex: Int = -1
+    @Published var activeSong: QqSong? = nil
     @Published var isPlaying: Bool = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var volume: Float = 0.8 {
-        didSet { player.volume = volume }
+        didSet {
+            player.volume = volume
+            savePlaybackState()
+        }
     }
-    @Published var playMode: PlayMode = .list
+    @Published var playMode: PlayMode = .list {
+        didSet { savePlaybackState() }
+    }
     @Published var notice: String = ""
+    @Published var history: [PlayHistoryEntry] = []
+    @Published var isViewingHistory: Bool = false
 
     @Published var isLoggedIn: Bool = false
     @Published var userUin: String = ""
 
     private var activeSearchQuery: String = ""
     private var activeSearchPage: Int = 1
+    private var pendingResumeSong: QqSong? = nil
+    private var pendingResumeTime: Double = 0
+    private var savedLastPlaylistId: String = ""
+    private var lastPersistAt: CFTimeInterval = 0
+    private var hasLoadedPersistence = false
 
     private let player = AVPlayer()
     private var endObserver: Any?
@@ -87,7 +118,15 @@ final class QQMusicService: ObservableObject {
     private var loginWebView: WKWebView?
     private var loginTimer: Timer?
 
+    private static var persistenceURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AuraEQ", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("playback_state.json")
+    }
+
     private init() {
+        loadPlaybackState()
         player.volume = volume
         refreshLoginState()
         setupRemoteMediaCommands()
@@ -97,6 +136,7 @@ final class QQMusicService: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.markCurrentSongFinished()
                 self?.playNext(fromEnded: true)
             }
         }
@@ -106,8 +146,109 @@ final class QQMusicService: ObservableObject {
     }
 
     var currentSong: QqSong? {
+        if let active = activeSong { return active }
         guard currentIndex >= 0 && currentIndex < queue.count else { return nil }
         return queue[currentIndex]
+    }
+
+    func savedProgress(for mid: String) -> (position: Double, duration: Double)? {
+        guard let entry = history.first(where: { $0.song.mid == mid }) else { return nil }
+        return (entry.lastPosition, entry.duration)
+    }
+
+    private func loadPlaybackState() {
+        defer { hasLoadedPersistence = true }
+        guard let data = try? Data(contentsOf: Self.persistenceURL),
+              let state = try? JSONDecoder().decode(PlaybackPersistence.self, from: data) else {
+            return
+        }
+        history = state.history
+        volume = state.volume
+        playMode = state.playMode
+        savedLastPlaylistId = state.lastPlaylistId
+        if let last = state.lastSong {
+            activeSong = last
+            pendingResumeSong = last
+            pendingResumeTime = state.lastPosition
+            currentTime = state.lastPosition
+            duration = state.lastDuration
+        }
+    }
+
+    func savePlaybackState() {
+        guard hasLoadedPersistence else { return }
+        if let song = currentSong {
+            updateHistoryProgress(song: song, position: currentTime, duration: duration)
+        }
+        let state = PlaybackPersistence(
+            history: Array(history.prefix(100)),
+            lastSong: currentSong,
+            lastPosition: currentTime,
+            lastDuration: duration,
+            lastPlaylistId: activePlaylistId.isEmpty ? savedLastPlaylistId : activePlaylistId,
+            volume: volume,
+            playMode: playMode
+        )
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: Self.persistenceURL, options: .atomic)
+        }
+    }
+
+    private func recordHistoryPlay(song: QqSong, initialPosition: Double) {
+        let existingDur = history.first(where: { $0.song.mid == song.mid })?.duration ?? 0
+        history.removeAll(where: { $0.song.mid == song.mid })
+        history.insert(
+            PlayHistoryEntry(
+                song: song,
+                lastPosition: initialPosition,
+                duration: existingDur,
+                playedAt: Date().timeIntervalSince1970
+            ),
+            at: 0
+        )
+        if history.count > 100 {
+            history = Array(history.prefix(100))
+        }
+    }
+
+    private func updateHistoryProgress(song: QqSong, position: Double, duration: Double) {
+        guard let idx = history.firstIndex(where: { $0.song.mid == song.mid }) else { return }
+        history[idx].lastPosition = position
+        if duration > 0 {
+            history[idx].duration = duration
+        }
+    }
+
+    private func markCurrentSongFinished() {
+        guard let song = currentSong else { return }
+        updateHistoryProgress(song: song, position: 0, duration: duration)
+        savePlaybackState()
+    }
+
+    func selectHistoryView() {
+        isViewingHistory = true
+        activePlaylistId = ""
+        activeSearchQuery = ""
+        listTitle = "最近播放"
+        isLoadingList = false
+        queue = history.map { $0.song }
+        totalSongs = queue.count
+        hasMore = false
+        if let active = activeSong, let idx = queue.firstIndex(where: { $0.mid == active.mid }) {
+            currentIndex = idx
+        } else {
+            currentIndex = -1
+        }
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        if isViewingHistory {
+            queue = []
+            totalSongs = 0
+            currentIndex = -1
+        }
+        savePlaybackState()
     }
 
     func refreshLoginState() {
@@ -235,13 +376,19 @@ final class QQMusicService: ObservableObject {
         }
 
         self.playlists = result
-        if let first = result.first, queue.isEmpty {
-            await selectPlaylist(first)
+        if queue.isEmpty {
+            if !savedLastPlaylistId.isEmpty, let savedPl = result.first(where: { $0.id == savedLastPlaylistId }) {
+                await selectPlaylist(savedPl)
+            } else if let first = result.first {
+                await selectPlaylist(first)
+            }
         }
     }
 
     func selectPlaylist(_ pl: QqPlaylist) async {
+        isViewingHistory = false
         activePlaylistId = pl.id
+        savedLastPlaylistId = pl.id
         activeSearchQuery = ""
         listTitle = pl.name
         isLoadingList = true
@@ -254,12 +401,17 @@ final class QQMusicService: ObservableObject {
         queue = page.songs
         totalSongs = page.total
         hasMore = page.hasMore
+        if let active = activeSong, let idx = queue.firstIndex(where: { $0.mid == active.mid }) {
+            currentIndex = idx
+        }
         isLoadingList = false
+        savePlaybackState()
     }
 
     func search(_ rawQuery: String) async {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        isViewingHistory = false
         activePlaylistId = ""
         activeSearchQuery = q
         activeSearchPage = 1
@@ -274,6 +426,9 @@ final class QQMusicService: ObservableObject {
         queue = page.songs
         totalSongs = page.total
         hasMore = page.hasMore
+        if let active = activeSong, let idx = queue.firstIndex(where: { $0.mid == active.mid }) {
+            currentIndex = idx
+        }
         isLoadingList = false
     }
 
@@ -296,13 +451,39 @@ final class QQMusicService: ObservableObject {
     }
 
     // MARK: - Playback & LRC Sync
-    func playIndex(_ idx: Int) async {
+    func playIndex(_ idx: Int, resumeAt: Double? = nil) async {
         guard !queue.isEmpty else { return }
         currentIndex = ((idx % queue.count) + queue.count) % queue.count
         let song = queue[currentIndex]
+
+        // If clicking a track from history (or resuming a saved song), restore its saved progress
+        var targetSeek: Double = resumeAt ?? 0
+        if resumeAt == nil && isViewingHistory,
+           let saved = savedProgress(for: song.mid),
+           saved.position > 5,
+           saved.duration <= 0 || saved.position < saved.duration - 8 {
+            targetSeek = saved.position
+        }
+
+        await playSong(song, resumeAt: targetSeek)
+    }
+
+    private func playSong(_ song: QqSong, resumeAt: Double = 0) async {
+        activeSong = song
+        pendingResumeSong = nil
+        pendingResumeTime = 0
         notice = ""
         lrcLines = []
         lastLrcIdx = -2
+        currentTime = resumeAt
+
+        recordHistoryPlay(song: song, initialPosition: resumeAt)
+        if isViewingHistory {
+            queue = history.map { $0.song }
+            totalSongs = queue.count
+            currentIndex = 0
+        }
+        savePlaybackState()
 
         async let lrcRaw = fetchLyric(songmid: song.mid)
         async let playURL = fetchPlayURL(songmid: song.mid)
@@ -314,6 +495,9 @@ final class QQMusicService: ObservableObject {
             usingFallbackClock = false
             let item = AVPlayerItem(url: url)
             player.replaceCurrentItem(with: item)
+            if resumeAt > 1 {
+                await player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
+            }
             player.play()
             isPlaying = true
             updateNowPlayingInfo()
@@ -321,7 +505,7 @@ final class QQMusicService: ObservableObject {
         } else {
             player.pause()
             usingFallbackClock = true
-            fallbackStartAt = CACurrentMediaTime()
+            fallbackStartAt = CACurrentMediaTime() - resumeAt
             isPlaying = false
             notice = "需要登录 QQ 音乐 VIP 播放完整音源（歌词已同步）"
             startPlaybackClock()
@@ -329,15 +513,26 @@ final class QQMusicService: ObservableObject {
     }
 
     func togglePlayPause() {
-        if queue.isEmpty { return }
-        if currentIndex < 0 {
-            Task { await playIndex(0) }
+        // Resume the persisted song & exact progress on first Play after app restart
+        if let resumeSong = pendingResumeSong, player.currentItem == nil {
+            let sec = pendingResumeTime
+            Task { await playSong(resumeSong, resumeAt: sec) }
+            return
+        }
+        if queue.isEmpty && activeSong == nil { return }
+        if player.currentItem == nil {
+            if currentIndex >= 0 && currentIndex < queue.count {
+                Task { await playIndex(currentIndex) }
+            } else if !queue.isEmpty {
+                Task { await playIndex(0) }
+            }
             return
         }
         guard !usingFallbackClock else { return }
         if isPlaying {
             player.pause()
             isPlaying = false
+            savePlaybackState()
         } else {
             player.play()
             isPlaying = true
@@ -372,9 +567,14 @@ final class QQMusicService: ObservableObject {
     func seek(to ratio: Double) {
         guard !usingFallbackClock, duration > 0 else { return }
         let sec = max(0, min(duration, ratio * duration))
-        player.seek(to: CMTime(seconds: sec, preferredTimescale: 600))
+        if player.currentItem != nil {
+            player.seek(to: CMTime(seconds: sec, preferredTimescale: 600))
+        } else if pendingResumeSong != nil {
+            pendingResumeTime = sec
+        }
         currentTime = sec
         updateNowPlayingInfo()
+        savePlaybackState()
     }
 
     // MARK: - macOS Hardware Media Keys (F7/F8/F9, AirPods, Control Center Now Playing)
@@ -481,6 +681,11 @@ final class QQMusicService: ObservableObject {
         self.duration = dur
         if Int(cur) != Int(cur - 0.14) {
             updateNowPlayingInfo()
+        }
+        let now = CACurrentMediaTime()
+        if now - lastPersistAt >= 3.0 {
+            lastPersistAt = now
+            savePlaybackState()
         }
 
         guard !lrcLines.isEmpty else { return }

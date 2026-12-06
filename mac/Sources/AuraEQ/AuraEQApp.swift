@@ -141,6 +141,9 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            QQMusicService.shared.savePlaybackState()
+        }
         AudioTapEngine.shared.stop()
     }
 
@@ -165,6 +168,7 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
             rootView: MenuBarPopoverView(
                 onClose: { [weak self] in self?.popover?.performClose(nil) },
                 onQuit: {
+                    QQMusicService.shared.savePlaybackState()
                     AudioTapEngine.shared.stop()
                     NSApp.terminate(nil)
                 }
