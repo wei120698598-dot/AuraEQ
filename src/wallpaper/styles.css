@@ -1,0 +1,258 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --c1: #36f1ff;
+  --c2: #8b7dff;
+  --c3: #ff4d9e;
+  --beat: 0;
+  --bass: 0;
+}
+
+html,
+body.wallpaper-body {
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+}
+
+.bg-media,
+#bg-canvas,
+#eq-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.bg-media {
+  object-fit: cover;
+  z-index: 0;
+}
+
+#bg-canvas {
+  z-index: 1;
+}
+
+#eq-canvas {
+  z-index: 2;
+}
+
+/* ========================================================
+   Cinema-Grade Multi-Style Beat-Reactive Lyrics Stage
+   ======================================================== */
+.lyric-stage {
+  position: fixed;
+  left: 7vw;
+  right: 7vw;
+  top: 13vh;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  perspective: 900px;
+  transition: opacity 0.55s ease, top 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lyric-stage.radial-pos {
+  top: 74vh;
+}
+
+.lyric-song {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: clamp(11px, 0.95vw, 14px);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(230, 242, 255, 0.78);
+  padding: 4px 14px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.06));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+  margin-bottom: 4px;
+}
+
+.lyric-song:empty {
+  display: none;
+}
+
+.lyric-line {
+  max-width: 100%;
+  letter-spacing: 0.04em;
+  line-height: 1.38;
+  word-break: break-word;
+}
+
+.lyric-line.prev,
+.lyric-line.next {
+  font-size: clamp(14px, 1.35vw, 22px);
+  font-weight: 500;
+  color: rgba(226, 236, 255, 0.34);
+  filter: blur(0.6px);
+  transform: scale(0.94);
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+  transition: opacity 0.45s ease, transform 0.45s ease;
+}
+
+/* ---------- STYLE 1: CINEMA (Shimmering Gradient + 3D Depth + Beat Breath) ---------- */
+.lyric-stage.style-cinema .lyric-line.curr {
+  font-size: clamp(28px, 3vw, 48px);
+  font-weight: 800;
+  background: linear-gradient(100deg, #ffffff 10%, var(--c1) 35%, #ffffff 52%, var(--c3) 76%, #ffffff 95%);
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 18px color-mix(in srgb, var(--c1) 55%, transparent))
+          drop-shadow(0 6px 20px rgba(0, 0, 0, 0.62));
+  transform: scale(calc(1 + var(--beat) * 0.055));
+  animation: auraShimmer 4.5s linear infinite;
+  transition: opacity 0.35s ease, transform 0.08s ease-out;
+}
+
+@keyframes auraShimmer {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 240% 50%; }
+}
+
+/* ---------- STYLE 2: KINETIC (Per-Character 3D Elastic Staggered Bounce + Glow Bar) ---------- */
+.lyric-stage.style-kinetic .lyric-line.curr {
+  position: relative;
+  font-size: clamp(28px, 3.1vw, 50px);
+  font-weight: 800;
+  color: #ffffff;
+  padding-bottom: 10px;
+  transform: scale(calc(1 + var(--beat) * 0.05));
+  transition: transform 0.08s ease-out;
+}
+
+.lyric-stage.style-kinetic .lyric-line.curr::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%) scaleX(calc(0.45 + var(--bass) * 0.75));
+  width: min(360px, 56%);
+  height: 2.5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--c1), #ffffff, var(--c3), transparent);
+  box-shadow: 0 0 16px var(--c1);
+  transition: transform 0.08s ease-out;
+}
+
+.kinetic-char {
+  display: inline-block;
+  white-space: pre;
+  text-shadow:
+    0 0 22px color-mix(in srgb, var(--c1) 65%, transparent),
+    0 0 40px color-mix(in srgb, var(--c2) 45%, transparent),
+    0 5px 18px rgba(0, 0, 0, 0.7);
+  opacity: 0;
+  transform: translateY(20px) rotateX(-55deg) scale(0.82);
+  animation: charPop 0.56s cubic-bezier(0.22, 1.28, 0.36, 1) forwards;
+}
+
+@keyframes charPop {
+  0% {
+    opacity: 0;
+    transform: translateY(22px) rotateX(-60deg) scale(0.8);
+    filter: blur(5px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) rotateX(0deg) scale(1);
+    filter: blur(0);
+  }
+}
+
+/* ---------- STYLE 3: NEON (Cyberpunk RGB Chromatic Split + Beat Glitch Pulse) ---------- */
+.lyric-stage.style-neon .lyric-line.curr {
+  position: relative;
+  font-size: clamp(28px, 3.1vw, 50px);
+  font-weight: 900;
+  letter-spacing: 0.07em;
+  color: #ffffff;
+  transform: scale(calc(1 + var(--beat) * 0.065)) skewX(calc(var(--beat) * -3deg));
+  text-shadow:
+    calc(-3px - var(--beat) * 7px) 0 12px var(--c1),
+    calc(3px + var(--beat) * 7px) 0 12px var(--c3),
+    0 0 26px var(--c2),
+    0 6px 22px rgba(0, 0, 0, 0.75);
+  transition: transform 0.06s ease-out, text-shadow 0.06s ease-out;
+}
+
+.lyric-stage.style-neon .lyric-line.prev,
+.lyric-stage.style-neon .lyric-line.next {
+  color: rgba(160, 232, 255, 0.34);
+  letter-spacing: 0.08em;
+}
+
+/* ---------- STYLE 4: VERTICAL (Editorial Vertical Calligraphy Right-Aligned) ---------- */
+.lyric-stage.style-vertical,
+.lyric-stage.style-vertical.radial-pos {
+  left: auto;
+  right: 5.5vw;
+  top: 12vh;
+  bottom: 12vh;
+  flex-direction: row-reverse;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 18px;
+  text-align: left;
+}
+
+.lyric-stage.style-vertical .lyric-song {
+  writing-mode: vertical-rl;
+  padding: 12px 5px;
+  letter-spacing: 0.22em;
+  margin-bottom: 0;
+  margin-left: 4px;
+}
+
+.lyric-stage.style-vertical .lyric-line {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  max-height: 74vh;
+  letter-spacing: 0.14em;
+}
+
+.lyric-stage.style-vertical .lyric-line.curr {
+  font-size: clamp(26px, 2.6vw, 42px);
+  font-weight: 700;
+  color: #ffffff;
+  padding-right: 12px;
+  border-right: 2px solid color-mix(in srgb, var(--c1) 70%, transparent);
+  text-shadow:
+    0 0 22px color-mix(in srgb, var(--c1) 58%, transparent),
+    0 4px 20px rgba(0, 0, 0, 0.72);
+  transform: scale(calc(1 + var(--beat) * 0.04));
+  transition: transform 0.09s ease-out;
+}
+
+.lyric-stage.style-vertical .lyric-line.prev,
+.lyric-stage.style-vertical .lyric-line.next {
+  font-size: clamp(14px, 1.3vw, 20px);
+  color: rgba(226, 236, 255, 0.36);
+}
+
+.lyric-line.curr.enter {
+  opacity: 0;
+  transform: translateY(14px) scale(0.95);
+}
+
+.hidden {
+  display: none !important;
+}

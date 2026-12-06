@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AuraEQ Wallpaper</title>
+  </head>
+  <body class="wallpaper-body">
+    <video id="custom-video" class="bg-media hidden" muted loop playsinline autoplay></video>
+    <img id="custom-image" class="bg-media hidden" alt="" />
+    <canvas id="bg-canvas"></canvas>
+    <canvas id="eq-canvas"></canvas>
+    <div id="lyric-stage" class="lyric-stage hidden">
+      <div id="lyric-song" class="lyric-song"></div>
+      <div id="lyric-prev" class="lyric-line prev"></div>
+      <div id="lyric-curr" class="lyric-line curr"></div>
+      <div id="lyric-next" class="lyric-line next"></div>
+    </div>
+    <script type="module" src="/src/wallpaper/main.ts"></script>
+  </body>
+</html>
