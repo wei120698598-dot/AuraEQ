@@ -1,11 +1,39 @@
 import AppKit
 import SwiftUI
 
+/// Borderless panel that can accept keyboard focus (for the search TextField) without activating the whole app or switching Spaces.
+private final class KeyablePanel: NSPanel {
+    var onEscape: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+}
+
+/// Invisible full-screen click-catcher placed directly behind the control panel.
+/// First click outside dismisses the panel AND swallows the click so Desktop/Finder is NOT selected
+/// and macOS "Click wallpaper to reveal desktop" never flings the panel away.
+private final class DismissBackdropPanel: NSPanel {
+    var onOutsideClick: (() -> Void)?
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        onOutsideClick?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onOutsideClick?()
+    }
+}
+
 @main
 final class AuraEQApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
-    private var globalClickMonitor: Any?
+    private var controlPanel: KeyablePanel?
+    private var backdropPanels: [DismissBackdropPanel] = []
+    private var isPanelOpen = false
 
     static func main() {
         let app = NSApplication.shared
@@ -160,14 +188,23 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         }
         self.statusItem = item
 
-        let pop = NSPopover()
-        // Use applicationDefined + explicit outside-click monitor so macOS transient
-        // dismissal never desyncs isShown or swallows the next status-bar click!
-        pop.behavior = .applicationDefined
-        pop.animates = true
-        pop.appearance = NSAppearance(named: .darkAqua)
-        pop.contentSize = NSSize(width: 368, height: 590)
-        pop.contentViewController = NSHostingController(
+        let panelSize = NSSize(width: 368, height: 590)
+        let panel = KeyablePanel(
+            contentRect: NSRect(origin: .zero, size: panelSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.onEscape = { [weak self] in self?.closePopover() }
+
+        let hosting = NSHostingController(
             rootView: MenuBarPopoverView(
                 onClose: { [weak self] in self?.closePopover() },
                 onQuit: {
@@ -179,12 +216,15 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
                 }
             )
         )
-        self.popover = pop
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.cornerRadius = 14
+        hosting.view.layer?.masksToBounds = true
+        panel.contentViewController = hosting
+        self.controlPanel = panel
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
-        guard let pop = popover else { return }
-        if pop.isShown {
+        if isPanelOpen {
             closePopover()
         } else {
             openPopover()
@@ -192,35 +232,56 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
     }
 
     private func openPopover() {
-        guard let pop = popover, let btn = statusItem?.button else { return }
-        pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-        pop.contentViewController?.view.window?.makeKey()
+        guard let panel = controlPanel, let btn = statusItem?.button, let btnWin = btn.window else { return }
 
-        removeClickMonitor()
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self = self, let pop = self.popover, pop.isShown else { return }
-            let loc = NSEvent.mouseLocation
-            // Ignore clicks on the status bar icon itself (handled by togglePopover)
-            if let btnWin = self.statusItem?.button?.window, btnWin.frame.contains(loc) {
-                return
-            }
-            // Ignore clicks inside the popover window itself
-            if let popWin = pop.contentViewController?.view.window, popWin.frame.contains(loc) {
-                return
-            }
-            self.closePopover()
+        // Position cleanly right below the menu bar icon, clamped within the active screen
+        let btnRect = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: btnRect.midX, y: btnRect.midY)) }) ?? NSScreen.main
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let pw = panel.frame.width
+        let ph = panel.frame.height
+        let x = max(vis.minX + 8, min(vis.maxX - pw - 8, btnRect.midX - pw * 0.5))
+        let y = min(btnRect.minY - ph - 6, vis.maxY - ph - 6)
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+
+        // Show invisible click-swallowing backdrops across all screens right below the panel (and below the menu bar)
+        clearBackdrops()
+        let backdropLevel = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+        for scr in NSScreen.screens {
+            let bd = DismissBackdropPanel(
+                contentRect: scr.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            bd.level = backdropLevel
+            bd.isOpaque = false
+            // Tiny non-zero alpha guarantees WindowServer routes clicks to this backdrop instead of passing through to Desktop
+            bd.backgroundColor = NSColor.black.withAlphaComponent(0.001)
+            bd.hasShadow = false
+            bd.ignoresMouseEvents = false
+            bd.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            bd.onOutsideClick = { [weak self] in self?.closePopover() }
+            bd.orderFrontRegardless()
+            backdropPanels.append(bd)
         }
+
+        panel.alphaValue = 1.0
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        isPanelOpen = true
     }
 
     private func closePopover() {
-        removeClickMonitor()
-        popover?.performClose(nil)
+        clearBackdrops()
+        controlPanel?.orderOut(nil)
+        isPanelOpen = false
     }
 
-    private func removeClickMonitor() {
-        if let mon = globalClickMonitor {
-            NSEvent.removeMonitor(mon)
-            globalClickMonitor = nil
+    private func clearBackdrops() {
+        for bd in backdropPanels {
+            bd.orderOut(nil)
         }
+        backdropPanels.removeAll()
     }
 }
