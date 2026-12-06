@@ -613,7 +613,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
         var cursorMoving: Float = 0
 
         // Track global cursor relative to this display's window frame (zero permissions needed)
-        // Automatically eases back to resting center (0.5, 0.5) when cursor is idle!
+        // Uses relative delta from resting origin (0.5, 0.5) so waking from idle NEVER jumps to cursor position!
         var isIdle = true
         if let winFrame = window?.frame, winFrame.width > 1, winFrame.height > 1 {
             let loc = NSEvent.mouseLocation
@@ -630,32 +630,28 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                 } else {
                     rawPrev = lastRawMouse
                     rawCurr = target
-                    let moveDist = hypot(rawCurr.x - rawPrev.x, rawCurr.y - rawPrev.y)
+                    let delta = rawCurr - rawPrev
+                    let moveDist = hypot(delta.x, delta.y)
                     if moveDist > 0.0008 {
                         cursorMoving = 1.0
                         cursorSpeed = min(2.0, moveDist / max(0.008, dt))
                         lastRawMouse = target
                         lastMouseMoveAt = now
-                    }
-                }
+                        isIdle = false
 
-                if now - lastMouseMoveAt < 1.0 {
-                    isIdle = false
-                    let prev = smoothMouse
-                    let lerpRate = min(1.0, dt * 13.0)
-                    smoothMouse += (target - smoothMouse) * lerpRate
-                    let instantVel = (smoothMouse - prev) / max(0.008, dt)
-                    let clampedVel = SIMD2<Float>(
-                        max(-1.6, min(1.6, instantVel.x)),
-                        max(-1.6, min(1.6, instantVel.y))
-                    )
-                    mouseVel += (clampedVel - mouseVel) * min(1.0, dt * 9.0)
-                    let speed = hypot(clampedVel.x, clampedVel.y)
-                    let targetEnergy = min(1.0, speed * 1.15)
-                    if targetEnergy > mouseEnergy {
+                        // Integrate relative motion directly from current (origin) position — zero jump
+                        smoothMouse = SIMD2<Float>(
+                            max(0.12, min(0.88, smoothMouse.x + delta.x * 0.85)),
+                            max(0.12, min(0.88, smoothMouse.y + delta.y * 0.85))
+                        )
+                        let instantVel = delta / max(0.008, dt)
+                        let clampedVel = SIMD2<Float>(
+                            max(-1.6, min(1.6, instantVel.x)),
+                            max(-1.6, min(1.6, instantVel.y))
+                        )
+                        mouseVel += (clampedVel - mouseVel) * min(1.0, dt * 10.0)
+                        let targetEnergy = min(1.0, hypot(clampedVel.x, clampedVel.y) * 1.15)
                         mouseEnergy += (targetEnergy - mouseEnergy) * min(1.0, dt * 10.0)
-                    } else {
-                        mouseEnergy = max(0, mouseEnergy - dt * 0.95)
                     }
                 }
             } else {
@@ -664,11 +660,13 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
         }
 
         if isIdle {
-            // Smoothly return camera / parallax / cursor effects back to centered resting state
-            let center = SIMD2<Float>(0.5, 0.5)
-            smoothMouse += (center - smoothMouse) * min(1.0, dt * 2.2)
+            // Gently hold briefly then ease back to resting origin (0.5, 0.5)
+            if now - lastMouseMoveAt > 0.45 {
+                let center = SIMD2<Float>(0.5, 0.5)
+                smoothMouse += (center - smoothMouse) * min(1.0, dt * 2.4)
+            }
             mouseVel *= max(0, 1.0 - dt * 5.0)
-            mouseEnergy = max(0, mouseEnergy - dt * 1.2)
+            mouseEnergy = max(0, mouseEnergy - dt * 1.3)
         }
 
         // Step 1: Run 2D Smoke Velocity & Density Advection compute kernel when Nebula is active
