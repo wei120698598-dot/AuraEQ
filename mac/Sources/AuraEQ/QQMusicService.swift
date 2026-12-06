@@ -339,6 +339,12 @@ final class QQMusicService: ObservableObject {
         let cookie = ConfigStore.shared.config.qqCookie
 
         if Self.hasAuthCookie(cookie) {
+            // 1. Personalized "猜你喜欢" (Personal Radio id=99) & "每日30首" (Daily 30)
+            result.append(QqPlaylist(id: "__guess_you_like__", name: "猜你喜欢", count: 0))
+            if let dailyId = await fetchDaily30PlaylistId(cookie: cookie) {
+                result.append(QqPlaylist(id: dailyId, name: "每日30首", count: 30))
+            }
+
             let uin = Self.extractUin(cookie)
             if let url = URL(string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&reqfrom=1&userid=\(uin)&format=json"),
                let data = await fetchData(url: url, cookie: cookie),
@@ -349,7 +355,7 @@ final class QQMusicService: ObservableObject {
                         let id = Self.idString(m["id"])
                         let title = (m["title"] as? String) ?? "我喜欢"
                         let cnt = (m["num0"] as? Int) ?? 0
-                        if !id.isEmpty && id != "0" {
+                        if !id.isEmpty && id != "0" && !result.contains(where: { $0.id == id }) {
                             result.append(QqPlaylist(id: id, name: title, count: cnt))
                         }
                     }
@@ -358,7 +364,7 @@ final class QQMusicService: ObservableObject {
                     for item in mydiss {
                         let id = Self.idString(item["dissid"])
                         let title = (item["title"] as? String) ?? ""
-                        if !id.isEmpty && !title.isEmpty {
+                        if !id.isEmpty && !title.isEmpty && !result.contains(where: { $0.id == id }) {
                             result.append(QqPlaylist(id: id, name: title, count: 0))
                         }
                     }
@@ -397,10 +403,17 @@ final class QQMusicService: ObservableObject {
         totalSongs = 0
         hasMore = false
 
-        let page = await fetchPlaylistPage(disstid: pl.id, offset: 0, limit: 50)
-        queue = page.songs
-        totalSongs = page.total
-        hasMore = page.hasMore
+        if pl.id == "__guess_you_like__" {
+            let songs = await fetchGuessYouLike(firstPlay: true)
+            queue = songs
+            totalSongs = songs.count
+            hasMore = !songs.isEmpty
+        } else {
+            let page = await fetchPlaylistPage(disstid: pl.id, offset: 0, limit: 50)
+            queue = page.songs
+            totalSongs = page.total
+            hasMore = page.hasMore
+        }
         if let active = activeSong, let idx = queue.firstIndex(where: { $0.mid == active.mid }) {
             currentIndex = idx
         }
@@ -435,7 +448,14 @@ final class QQMusicService: ObservableObject {
     func loadMore() async {
         guard hasMore && !isLoadingList else { return }
         isLoadingList = true
-        if !activePlaylistId.isEmpty {
+        if activePlaylistId == "__guess_you_like__" {
+            let more = await fetchGuessYouLike(firstPlay: false)
+            let existing = Set(queue.map { $0.mid })
+            let unique = more.filter { !existing.contains($0.mid) }
+            queue.append(contentsOf: unique)
+            totalSongs = queue.count
+            hasMore = !more.isEmpty
+        } else if !activePlaylistId.isEmpty {
             let page = await fetchPlaylistPage(disstid: activePlaylistId, offset: queue.count, limit: 50)
             queue.append(contentsOf: page.songs)
             totalSongs = page.total
@@ -717,6 +737,66 @@ final class QQMusicService: ObservableObject {
         }
         req.httpBody = body
         return try? await URLSession.shared.data(for: req).0
+    }
+
+    private func fetchDaily30PlaylistId(cookie: String) async -> String? {
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "daily": [
+                "module": "music.recommend.RecommendFeed",
+                "method": "get_recommend_feed",
+                "param": ["direction": 0, "page": 1, "v_cache": [], "v_uniq": [], "s_num": 0]
+            ]
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let body = try? JSONSerialization.data(withJSONObject: payload),
+              let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dailyData = (json["daily"] as? [String: Any])?["data"] as? [String: Any],
+              let shelves = dailyData["v_shelf"] as? [[String: Any]] else {
+            return nil
+        }
+        for shelf in shelves {
+            for niche in (shelf["v_niche"] as? [[String: Any]]) ?? [] {
+                for card in (niche["v_card"] as? [[String: Any]]) ?? [] {
+                    let title = (card["title"] as? String) ?? ""
+                    let id = Self.idString(card["id"])
+                    if title.contains("每日30") && !id.isEmpty && id != "0" {
+                        return id
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func fetchGuessYouLike(firstPlay: Bool) async -> [QqSong] {
+        let cookie = ConfigStore.shared.config.qqCookie
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0, "format": "json"],
+            "radio": [
+                "module": "pf.radiosvr",
+                "method": "GetRadiosonglist",
+                "param": ["id": 99, "firstplay": firstPlay ? 1 : 0, "num": 20]
+            ]
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let body = try? JSONSerialization.data(withJSONObject: payload),
+              let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let radioData = (json["radio"] as? [String: Any])?["data"] as? [String: Any],
+              let list = radioData["track_list"] as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { item in
+            let mid = (item["mid"] as? String) ?? ""
+            let name = (item["name"] as? String) ?? (item["title"] as? String) ?? ""
+            guard !mid.isEmpty && !name.isEmpty else { return nil }
+            let singer = (item["singer"] as? [[String: Any]])?
+                .compactMap { $0["name"] as? String }
+                .joined(separator: " / ") ?? ""
+            return QqSong(mid: mid, name: name, singer: singer)
+        }
     }
 
     private func fetchPlaylistPage(disstid: String, offset: Int, limit: Int) async -> (songs: [QqSong], total: Int, hasMore: Bool) {
