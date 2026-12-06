@@ -83,21 +83,62 @@ static float fbm(float2 p) {
     return v;
 }
 
-static float3 renderNebula(float2 uv, constant Uniforms& u) {
+static float3 renderNebula(float2 uv, constant Uniforms& u, constant float4* trail) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
-    float2 mp = (u.mouse - 0.5) * float2(aspect, 1.0);
-    float2 dmp = p - mp;
-    float md = length(dmp);
 
-    // Interactive fluid swirl + wake displacement along cursor velocity
-    float mInfluence = exp(-md * md * 7.5);
-    float2 vel = u.mouseVel * float2(aspect, 1.0);
-    float angle = (0.38 + u.mouseEnergy * 1.15) * mInfluence;
-    float ca = cos(angle), sa = sin(angle);
-    float2 swirled = float2(ca * dmp.x - sa * dmp.y, sa * dmp.x + ca * dmp.y);
-    float2 wp = mp + mix(dmp, swirled, 0.55) - vel * mInfluence * 0.55;
+    // Hydrodynamic "blade slicing through water" wake along the cursor ribbon trail
+    float2 wakeDisp = float2(0.0);
+    float cutCore = 0.0;
+    float crestGlow = 0.0;
+    float wakeTurb = 0.0;
 
+    for (int i = 0; i < 15; i++) {
+        float4 a = trail[i];
+        float4 b = trail[i + 1];
+        float segEnergy = max(a.z, b.z);
+        if (segEnergy < 0.005) continue;
+
+        float2 ap = (a.xy - 0.5) * float2(aspect, 1.0);
+        float2 bp = (b.xy - 0.5) * float2(aspect, 1.0);
+        float2 ba = bp - ap;
+        float segLen = length(ba);
+        if (segLen < 0.0004) continue;
+
+        float2 pa = p - ap;
+        float h = clamp(dot(pa, ba) / (segLen * segLen), 0.0, 1.0);
+        float2 closest = ap + ba * h;
+        float2 diff = p - closest;
+        float d = length(diff);
+
+        // Energy & age along this point of the ribbon (tip = crisp, tail = spreading wake)
+        float e = mix(a.z, b.z, h);
+        float age = 1.0 - e;
+        float2 dir = ba / segLen;
+        float2 perp = float2(-dir.y, dir.x);
+        float signedSide = dot(diff, perp);
+        float sideSign = signedSide >= 0.0 ? 1.0 : -1.0;
+
+        // Wake spreads wider like water ripples as it ages
+        float wakeWidth = 0.016 + age * 0.055;
+        float falloff = exp(-(d * d) / max(0.00015, wakeWidth * wakeWidth));
+
+        // Part the cosmic fluid outward perpendicular to the blade + subtle drag along the cut
+        float partProfile = (d / max(0.004, wakeWidth)) * exp(-d / wakeWidth);
+        wakeDisp += perp * sideSign * partProfile * e * 0.14 - dir * falloff * e * 0.035;
+        wakeTurb = max(wakeTurb, falloff * e);
+
+        // Razor-sharp silver-cyan filament at the fresh cut center
+        float bladeLine = exp(-d * (145.0 - age * 75.0)) * e * e;
+        cutCore = max(cutCore, bladeLine);
+
+        // Twin spreading water-crest ripples flanking the cut (V-wake ridges)
+        float ridgeDist = 0.008 + age * 0.048;
+        float ridge = exp(-abs(d - ridgeDist) * (72.0 - age * 30.0)) * e * (1.0 - age * 0.45);
+        crestGlow = max(crestGlow, ridge);
+    }
+
+    float2 wp = p - wakeDisp;
     float t = u.time * 0.14;
     float r = length(p);
 
@@ -105,7 +146,7 @@ static float3 renderNebula(float2 uv, constant Uniforms& u) {
         fbm(wp * 1.6 + float2(t, -t * 0.6)),
         fbm(wp * 1.6 + float2(-t * 0.7, t * 0.9) + 4.2)
     );
-    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow + u.mouseEnergy * 0.45 * mInfluence) + float2(t * 0.3));
+    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow + wakeTurb * 0.55) + float2(t * 0.3));
 
     float3 cDeep = float3(0.015, 0.025, 0.065);
     float3 cCyan = float3(0.08, 0.68, 0.86);
@@ -116,23 +157,23 @@ static float3 renderNebula(float2 uv, constant Uniforms& u) {
     col = mix(col, cCyan, smoothstep(0.35, 0.85, q.x) * 0.75);
     col = mix(col, cMagenta, smoothstep(0.45, 0.92, q.y) * (0.35 + u.mid * 0.45));
 
-    // Soft plasma luminescence & stardust ripple under the cursor
-    float cursorHalo = exp(-md * 4.8) * (0.14 + u.mouseEnergy * 0.52);
-    float cursorRipple = exp(-abs(md - (0.06 + u.mouseEnergy * 0.14)) * 22.0) * u.mouseEnergy * 0.35;
-    col += mix(cCyan, cMagenta, q.y) * (cursorHalo * (0.65 + f * 0.9) + cursorRipple);
+    // Luminous water-slice edge + twin refracted wake crests
+    float3 sliceCol = mix(float3(0.72, 0.96, 1.0), float3(1.0, 0.98, 1.0), cutCore);
+    col += sliceCol * cutCore * 0.85;
+    col += mix(cCyan, cMagenta, q.y) * crestGlow * (0.55 + f * 0.65);
 
     float core = exp(-r * (2.6 - u.bass * 0.8 * u.glow));
     col += (cCyan * 0.45 + cViolet * 0.55) * core * (0.28 + (u.bass * 0.65 + u.beat * 0.55) * u.glow);
 
-    // Interactive starfield: stars gently bend and brighten as cursor glides past
-    float2 starUv = uv - vel * exp(-md * 5.0) * 0.018;
+    // Stars gently part along the wake and shimmer at the crests
+    float2 starUv = uv - wakeDisp * float2(1.0 / aspect, 1.0) * 0.18;
     float2 starGrid = floor(starUv * float2(220.0, 140.0));
     float starRnd = hash21(starGrid);
     if (starRnd > 0.991) {
         float2 cellUv = fract(starUv * float2(220.0, 140.0)) - 0.5;
         float d = length(cellUv);
         float twinkle = 0.55 + 0.45 * sin(u.time * (2.0 + starRnd * 5.0) + starRnd * 40.0);
-        float nearBoost = 1.0 + exp(-md * 5.5) * (0.9 + u.mouseEnergy * 1.4);
+        float nearBoost = 1.0 + (crestGlow + cutCore) * 1.6;
         col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * nearBoost;
     }
 
@@ -315,12 +356,14 @@ static float3 renderTunnel(float2 uv, constant Uniforms& u) {
     return col;
 }
 
-fragment float4 aura_fragment(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
+fragment float4 aura_fragment(VertexOut in [[stage_in]],
+                              constant Uniforms& u [[buffer(0)]],
+                              constant float4* trail [[buffer(1)]]) {
     if (u.mode < 0) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
     float3 color;
-    if (u.mode == 0) color = renderNebula(in.uv, u);
+    if (u.mode == 0) color = renderNebula(in.uv, u, trail);
     else if (u.mode == 1) color = renderLiquid(in.uv, u);
     else if (u.mode == 2) color = renderHorizon(in.uv, u);
     else if (u.mode == 3) color = renderBlackhole(in.uv, u);
@@ -341,6 +384,10 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var smoothMouse = SIMD2<Float>(0.5, 0.5)
     private var mouseVel = SIMD2<Float>(0, 0)
     private var mouseEnergy: Float = 0
+    // 16-point ribbon trail for hydrodynamic water-slice wake (xy = uv, z = energy, w = speed)
+    private var mouseTrail = [SIMD4<Float>](repeating: SIMD4<Float>(0.5, 0.5, 0, 0), count: 16)
+    private var lastTrailPos = SIMD2<Float>(0.5, 0.5)
+    private var hasTrailSeed = false
 
     var currentSnapshot = AudioSnapshot()
 
@@ -397,6 +444,11 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
         let dt = Float(min(0.05, max(0.001, now - lastDrawAt)))
         lastDrawAt = now
 
+        // Decay all trail ribbon points smoothly like water ripples healing
+        for i in 0..<mouseTrail.count {
+            mouseTrail[i].z = max(0, mouseTrail[i].z - dt * 1.15)
+        }
+
         // Track global cursor relative to this display's window frame (zero permissions needed)
         if let winFrame = window?.frame, winFrame.width > 1, winFrame.height > 1 {
             let loc = NSEvent.mouseLocation
@@ -406,7 +458,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                     Float((loc.y - winFrame.minY) / winFrame.height)
                 )
                 let prev = smoothMouse
-                let lerpRate = min(1.0, dt * 11.0)
+                let lerpRate = min(1.0, dt * 13.0)
                 smoothMouse += (target - smoothMouse) * lerpRate
                 let instantVel = (smoothMouse - prev) / max(0.008, dt)
                 let clampedVel = SIMD2<Float>(
@@ -421,7 +473,25 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                 } else {
                     mouseEnergy = max(0, mouseEnergy - dt * 0.95)
                 }
+
+                // Append to ribbon trail when cursor slices across screen
+                if !hasTrailSeed {
+                    lastTrailPos = target
+                    hasTrailSeed = true
+                } else {
+                    let stepDist = hypot(target.x - lastTrailPos.x, target.y - lastTrailPos.y)
+                    if stepDist > 0.004 {
+                        // Shift ribbon back and insert fresh blade-tip point
+                        for i in stride(from: mouseTrail.count - 1, through: 1, by: -1) {
+                            mouseTrail[i] = mouseTrail[i - 1]
+                        }
+                        let energy = min(1.0, 0.35 + speed * 0.85)
+                        mouseTrail[0] = SIMD4<Float>(target.x, target.y, energy, speed)
+                        lastTrailPos = target
+                    }
+                }
             } else {
+                hasTrailSeed = false
                 mouseVel *= max(0, 1.0 - dt * 5.0)
                 mouseEnergy = max(0, mouseEnergy - dt * 1.4)
             }
@@ -443,6 +513,11 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+        mouseTrail.withUnsafeBytes { ptr in
+            if let base = ptr.baseAddress {
+                encoder.setFragmentBytes(base, length: MemoryLayout<SIMD4<Float>>.stride * mouseTrail.count, index: 1)
+            }
+        }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         encoder.endEncoding()
         cmdBuf.present(drawable)
