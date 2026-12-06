@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import AppKit
+import MediaPlayer
 import WebKit
 
 struct QqSong: Identifiable, Equatable {
@@ -89,6 +90,7 @@ final class QQMusicService: ObservableObject {
     private init() {
         player.volume = volume
         refreshLoginState()
+        setupRemoteMediaCommands()
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
@@ -314,6 +316,7 @@ final class QQMusicService: ObservableObject {
             player.replaceCurrentItem(with: item)
             player.play()
             isPlaying = true
+            updateNowPlayingInfo()
             startPlaybackClock()
         } else {
             player.pause()
@@ -339,6 +342,7 @@ final class QQMusicService: ObservableObject {
             player.play()
             isPlaying = true
         }
+        updateNowPlayingInfo()
     }
 
     func playNext(fromEnded: Bool = false) {
@@ -370,6 +374,86 @@ final class QQMusicService: ObservableObject {
         let sec = max(0, min(duration, ratio * duration))
         player.seek(to: CMTime(seconds: sec, preferredTimescale: 600))
         currentTime = sec
+        updateNowPlayingInfo()
+    }
+
+    // MARK: - macOS Hardware Media Keys (F7/F8/F9, AirPods, Control Center Now Playing)
+    private func setupRemoteMediaCommands() {
+        let cc = MPRemoteCommandCenter.shared()
+
+        cc.playCommand.isEnabled = true
+        cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if !self.isPlaying { self.togglePlayPause() }
+            }
+            return .success
+        }
+
+        cc.pauseCommand.isEnabled = true
+        cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.isPlaying { self.togglePlayPause() }
+            }
+            return .success
+        }
+
+        cc.togglePlayPauseCommand.isEnabled = true
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.togglePlayPause()
+            }
+            return .success
+        }
+
+        cc.nextTrackCommand.isEnabled = true
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.playNext(fromEnded: false)
+            }
+            return .success
+        }
+
+        cc.previousTrackCommand.isEnabled = true
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.playPrev()
+            }
+            return .success
+        }
+
+        cc.changePlaybackPositionCommand.isEnabled = true
+        cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            Task { @MainActor in
+                guard let self = self, self.duration > 0 else { return }
+                self.seek(to: posEvent.positionTime / self.duration)
+            }
+            return .success
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        let center = MPNowPlayingInfoCenter.default()
+        guard let song = currentSong else {
+            center.nowPlayingInfo = nil
+            center.playbackState = .stopped
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: song.name,
+            MPMediaItemPropertyArtist: song.singer,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
     }
 
     private func startPlaybackClock() {
@@ -395,6 +479,9 @@ final class QQMusicService: ObservableObject {
         }
         self.currentTime = cur
         self.duration = dur
+        if Int(cur) != Int(cur - 0.14) {
+            updateNowPlayingInfo()
+        }
 
         guard !lrcLines.isEmpty else { return }
         var idx = -1

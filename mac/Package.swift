@@ -24,6 +24,7 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("MediaPlayer"),
                 .linkedFramework("WebKit")
             ]
         )
