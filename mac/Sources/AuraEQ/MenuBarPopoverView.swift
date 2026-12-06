@@ -85,6 +85,106 @@ struct MenuBarPopoverView: View {
     }
 }
 
+/// Horizontal chip strip supporting mouse click-drag, mouse wheel, AND trackpad two-finger swipe,
+/// while preserving instant taps on buttons inside.
+private struct DraggableHorizontalBar<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    @State private var offsetX: CGFloat = 0
+    @State private var dragStartOffset: CGFloat? = nil
+    @State private var containerW: CGFloat = 0
+    @State private var contentW: CGFloat = 0
+
+    private var minOffset: CGFloat {
+        min(0, containerW - contentW)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            content()
+                .fixedSize(horizontal: true, vertical: false)
+                .background(
+                    GeometryReader { inner in
+                        Color.clear
+                            .onAppear { contentW = inner.size.width }
+                            .onChange(of: inner.size.width) { _, newW in
+                                contentW = newW
+                                offsetX = max(min(0, containerW - newW), min(0, offsetX))
+                            }
+                    }
+                )
+                .offset(x: offsetX)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onAppear { containerW = geo.size.width }
+                .onChange(of: geo.size.width) { _, newW in
+                    containerW = newW
+                    offsetX = max(min(0, newW - contentW), min(0, offsetX))
+                }
+        }
+        .frame(height: 28)
+        .clipped()
+        .contentShape(Rectangle())
+        .background(
+            ScrollWheelCatcher { dx, dy in
+                let delta = abs(dx) > abs(dy) ? dx : dy
+                guard delta != 0 else { return }
+                offsetX = max(minOffset, min(0, offsetX + delta))
+            }
+        )
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6)
+                .onChanged { val in
+                    let base = dragStartOffset ?? offsetX
+                    if dragStartOffset == nil { dragStartOffset = offsetX }
+                    offsetX = max(minOffset, min(0, base + val.translation.width))
+                }
+                .onEnded { _ in
+                    dragStartOffset = nil
+                }
+        )
+    }
+}
+
+private struct ScrollWheelCatcher: NSViewRepresentable {
+    let onScroll: (CGFloat, CGFloat) -> Void
+
+    func makeNSView(context: Context) -> WheelView {
+        let v = WheelView()
+        v.onScroll = onScroll
+        return v
+    }
+
+    func updateNSView(_ nsView: WheelView, context: Context) {
+        nsView.onScroll = onScroll
+    }
+
+    final class WheelView: NSView {
+        var onScroll: ((CGFloat, CGFloat) -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let m = monitor {
+                NSEvent.removeMonitor(m)
+                monitor = nil
+            }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self = self, let win = self.window, event.window === win else { return event }
+                let pt = self.convert(event.locationInWindow, from: nil)
+                guard self.bounds.contains(pt) else { return event }
+                let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+                self.onScroll?(event.scrollingDeltaX * scale, event.scrollingDeltaY * scale)
+                return nil
+            }
+        }
+
+        deinit {
+            if let m = monitor { NSEvent.removeMonitor(m) }
+        }
+    }
+}
+
 // MARK: - Music Tab (Isolated so visual tab never re-renders on playback clock ticks)
 private struct MusicTabView: View {
     @ObservedObject var music = QQMusicService.shared
@@ -154,8 +254,8 @@ private struct MusicTabView: View {
                 Spacer()
             }
 
-            // Playlist chips (with Recently Played history chip first)
-            ScrollView(.horizontal, showsIndicators: false) {
+            // Playlist chips (supports mouse click-drag, mouse wheel, and trackpad swipe)
+            DraggableHorizontalBar {
                 HStack(spacing: 5) {
                     Button {
                         music.selectHistoryView()
