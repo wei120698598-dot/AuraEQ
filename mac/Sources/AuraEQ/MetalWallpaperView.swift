@@ -111,6 +111,80 @@ kernel void water_sim_kernel(
     nextTex.write(float4(next, 0.0, 0.0, 1.0), gid);
 }
 
+// Real 2D Smoke Velocity & Density Advection GPU Compute Kernel (256x144 RGBA16F ping-pong)
+// RG = fluid velocity (vx, vy), B = cleared/thinned smoke channel, A = displaced edge wisp
+kernel void smoke_sim_kernel(
+    texture2d<float, access::sample> prevTex [[texture(0)]],
+    texture2d<float, access::write> nextTex [[texture(1)]],
+    constant WaterSimUniforms& w [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = nextTex.get_width();
+    uint height = nextTex.get_height();
+    if (gid.x >= width || gid.y >= height) return;
+
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 invRes = float2(1.0 / float(width), 1.0 / float(height));
+    float2 uv = (float2(gid) + 0.5) * invRes;
+
+    // 1. Sample local state & gentle 4-neighbor viscous diffusion (keeps smoke soft & wispy)
+    float4 c = prevTex.sample(s, uv);
+    float4 l = prevTex.sample(s, uv - float2(invRes.x, 0.0));
+    float4 r = prevTex.sample(s, uv + float2(invRes.x, 0.0));
+    float4 d = prevTex.sample(s, uv - float2(0.0, invRes.y));
+    float4 u = prevTex.sample(s, uv + float2(0.0, invRes.y));
+    float4 diffused = c * 0.68 + (l + r + d + u) * 0.08;
+
+    // 2. Semi-Lagrangian advection: smoke drifts & curls lazily along its own velocity field
+    float2 backUv = uv - diffused.xy * float2(1.0 / max(0.5, w.aspect), 1.0) * 0.011;
+    float4 adv = prevTex.sample(s, backUv);
+    // Blend slightly with diffused state for velvety smoke viscosity
+    float4 state = mix(adv, diffused, 0.22);
+
+    // Subtle curl / vorticity confinement so the wake curls like lazy smoke ribbons
+    float curl = (r.y - l.y) - (u.x - d.x);
+    float2 vortForce = float2(u.y - d.y, -(r.x - l.x)) * curl * 0.35;
+    state.xy = (state.xy + vortForce) * 0.976; // velocity inertia (~2.5-3s)
+    state.z *= 0.984;                          // cleared channel heals slowly back (~3s)
+    state.w *= 0.980;                          // displaced wisps dissolve softly
+
+    // 3. Hand sweeping through smoke: gently push smoke forward & part it softly to both sides
+    if (w.moving > 0.5) {
+        float2 p = uv * float2(w.aspect, 1.0);
+        float2 a = w.prevMouse * float2(w.aspect, 1.0);
+        float2 b = w.currMouse * float2(w.aspect, 1.0);
+        float2 ba = b - a;
+        float segLen = length(ba);
+        if (segLen > 1e-5) {
+            float2 dir = ba / segLen;
+            float2 perp = float2(-dir.y, dir.x);
+            float h = clamp(dot(p - a, ba) / (segLen * segLen), 0.0, 1.0);
+            float2 diff = p - (a + ba * h);
+            float dist = length(diff);
+            float side = dot(diff, perp);
+
+            // Soft hand-sized Gaussian brush (radius ~0.048 in screen height)
+            float brush = exp(-(dist * dist) / 0.0024);
+            float strength = min(0.85, 0.20 + w.speed * 0.55);
+
+            // Forward drag + gentle outward parting + subtle opposite-side curl
+            float2 pushVel = dir * brush * strength * 0.55
+                           + perp * (side / max(0.018, dist + 0.018)) * brush * strength * 0.22;
+            state.xy += pushVel;
+
+            // Center of sweep thins out slightly (revealing deeper space behind smoke)
+            state.z = min(1.0, state.z + brush * strength * 0.28);
+
+            // Soft ring of displaced smoke gathers gently at the edges of the sweep
+            float edgeRing = exp(-pow((dist - 0.055) / 0.032, 2.0));
+            state.w = min(1.0, state.w + edgeRing * strength * 0.20);
+        }
+    }
+
+    state.xy = clamp(state.xy, float2(-1.4), float2(1.4));
+    nextTex.write(state, gid);
+}
+
 vertex VertexOut aura_vertex(uint vid [[vertex_id]]) {
     float2 pos[6] = {
         float2(-1.0, -1.0), float2( 1.0, -1.0), float2(-1.0,  1.0),
@@ -151,22 +225,17 @@ static float fbm(float2 p) {
     return v;
 }
 
-static float3 renderNebula(float2 uv, constant Uniforms& u, texture2d<float> waterTex) {
+static float3 renderNebula(float2 uv, constant Uniforms& u, texture2d<float> smokeTex) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 texel = float2(1.0 / 320.0, 1.0 / 180.0);
-
-    // Sample real 2D water-wave heightfield gradient for smooth optical refraction
-    float hL = waterTex.sample(s, uv - float2(texel.x, 0.0)).r;
-    float hR = waterTex.sample(s, uv + float2(texel.x, 0.0)).r;
-    float hD = waterTex.sample(s, uv - float2(0.0, texel.y)).r;
-    float hU = waterTex.sample(s, uv + float2(0.0, texel.y)).r;
-    float2 grad = float2(hR - hL, hU - hD);
-    float slope = length(grad);
+    float4 sm = smokeTex.sample(s, uv);
+    float2 smokeVel = sm.xy;
+    float clearing = sm.z; // 0..1: softly thinned smoke channel
+    float wisp = sm.w;     // 0..1: subtly gathered smoke edge
 
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
-    // Refract the cosmic nebula cleanly through the moving water ripples
-    float2 wp = p + grad * 0.16;
+    // Gently advect the nebula clouds along the lazy smoke velocity field
+    float2 wp = p - smokeVel * 0.16;
     float t = u.time * 0.14;
     float r = length(p);
 
@@ -176,34 +245,32 @@ static float3 renderNebula(float2 uv, constant Uniforms& u, texture2d<float> wat
     );
     float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow) + float2(t * 0.3));
 
+    // Hand sweeping through smoke gently thins the cloud density in the wake & puffs wisps at edges
+    float density = clamp(f * (1.0 - clearing * 0.32) + wisp * 0.10, 0.0, 1.0);
+
     float3 cDeep = float3(0.015, 0.025, 0.065);
     float3 cCyan = float3(0.08, 0.68, 0.86);
     float3 cViolet = float3(0.48, 0.18, 0.88);
     float3 cMagenta = float3(0.92, 0.25, 0.58);
 
-    float3 col = mix(cDeep, cViolet, smoothstep(0.18, 0.72, f));
-    col = mix(col, cCyan, smoothstep(0.35, 0.85, q.x) * 0.75);
-    col = mix(col, cMagenta, smoothstep(0.45, 0.92, q.y) * (0.35 + u.mid * 0.45));
+    float3 col = mix(cDeep, cViolet, smoothstep(0.18, 0.72, density));
+    col = mix(col, cCyan, smoothstep(0.35, 0.85, q.x) * (0.75 - clearing * 0.20));
+    col = mix(col, cMagenta, smoothstep(0.45, 0.92, q.y) * (0.35 + u.mid * 0.45) * (1.0 - clearing * 0.18));
 
-    // Real water-surface directional specular glint on the wave slopes (subtle & liquid)
-    float3 normal = normalize(float3(grad * 5.2, 1.0));
-    float3 lightDir = normalize(float3(0.38, 0.55, 0.74));
-    float spec = pow(max(0.0, dot(normal, lightDir)), 18.0) * smoothstep(0.01, 0.12, slope);
-    float fresnel = smoothstep(0.015, 0.28, slope) * 0.18;
-    col += mix(cCyan, float3(0.88, 0.96, 1.0), 0.55) * (spec * 0.65 + fresnel * (0.4 + f * 0.6));
+    // Faintest wisp catchlight where smoke curls softly at the edges (no water glare)
+    col += mix(cViolet, cCyan, q.x) * wisp * f * 0.12;
 
     float core = exp(-r * (2.6 - u.bass * 0.8 * u.glow));
     col += (cCyan * 0.45 + cViolet * 0.55) * core * (0.28 + (u.bass * 0.65 + u.beat * 0.55) * u.glow);
 
-    // Stars refract softly through the passing ripples
-    float2 starUv = uv + grad * 0.014;
-    float2 starGrid = floor(starUv * float2(220.0, 140.0));
+    // Background stars remain steady in deep space, becoming subtly clearer where smoke parts
+    float2 starGrid = floor(uv * float2(220.0, 140.0));
     float starRnd = hash21(starGrid);
     if (starRnd > 0.991) {
-        float2 cellUv = fract(starUv * float2(220.0, 140.0)) - 0.5;
+        float2 cellUv = fract(uv * float2(220.0, 140.0)) - 0.5;
         float d = length(cellUv);
         float twinkle = 0.55 + 0.45 * sin(u.time * (2.0 + starRnd * 5.0) + starRnd * 40.0);
-        col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * (1.0 + slope * 1.4);
+        col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * (1.0 + clearing * 0.45);
     }
 
     col *= 1.0 - smoothstep(0.55, 1.35, r) * 0.45;
@@ -407,11 +474,19 @@ fragment float4 aura_fragment(VertexOut in [[stage_in]],
 final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
+    // Retained 2D Shallow-Water Wave Engine (available for future water-surface presets)
     private var waterSimPipeline: MTLComputePipelineState?
     private var waterTextures: [MTLTexture] = []
     private var waterIdx = 0
     private let waterW = 320
     private let waterH = 180
+
+    // 2D Smoke Velocity & Density Advection Engine for Nebula
+    private var smokeSimPipeline: MTLComputePipelineState?
+    private var smokeTextures: [MTLTexture] = []
+    private var smokeIdx = 0
+    private let smokeW = 256
+    private let smokeH = 144
 
     private let startTime = CACurrentMediaTime()
     private var lastDrawAt = CACurrentMediaTime()
@@ -460,6 +535,9 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             if let waterFn = library.makeFunction(name: "water_sim_kernel") {
                 self.waterSimPipeline = try device.makeComputePipelineState(function: waterFn)
             }
+            if let smokeFn = library.makeFunction(name: "smoke_sim_kernel") {
+                self.smokeSimPipeline = try device.makeComputePipelineState(function: smokeFn)
+            }
 
             let texDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .r16Float,
@@ -479,6 +557,30 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                             mipmapLevel: 0,
                             withBytes: base,
                             bytesPerRow: waterW * MemoryLayout<UInt16>.stride
+                        )
+                    }
+                }
+                return tex
+            }
+
+            let smokeDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: smokeW,
+                height: smokeH,
+                mipmapped: false
+            )
+            smokeDesc.usage = [.shaderRead, .shaderWrite]
+            smokeDesc.storageMode = .shared
+            let zeroSmoke = [UInt16](repeating: 0, count: smokeW * smokeH * 4)
+            smokeTextures = (0..<2).compactMap { _ in
+                guard let tex = device.makeTexture(descriptor: smokeDesc) else { return nil }
+                zeroSmoke.withUnsafeBytes { ptr in
+                    if let base = ptr.baseAddress {
+                        tex.replace(
+                            region: MTLRegionMake2D(0, 0, smokeW, smokeH),
+                            mipmapLevel: 0,
+                            withBytes: base,
+                            bytesPerRow: smokeW * MemoryLayout<UInt16>.stride * 4
                         )
                     }
                 }
@@ -556,14 +658,13 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             }
         }
 
-        // Step 1: Run 2D Shallow-Water Wave Equation compute kernel when Nebula is active
+        // Step 1: Run 2D Smoke Velocity & Density Advection compute kernel when Nebula is active
         if cfg.wallpaperPreset.shaderIndex == 0,
-           let simPipe = waterSimPipeline,
-           waterTextures.count == 3,
+           let simPipe = smokeSimPipeline,
+           smokeTextures.count == 2,
            let compEnc = cmdBuf.makeComputeCommandEncoder() {
-            let prevTex = waterTextures[waterIdx]
-            let currTex = waterTextures[(waterIdx + 1) % 3]
-            let nextTex = waterTextures[(waterIdx + 2) % 3]
+            let srcTex = smokeTextures[smokeIdx]
+            let dstTex = smokeTextures[(smokeIdx + 1) % 2]
 
             var simU = WaterSimUniforms(
                 prevMouse: rawPrev,
@@ -571,20 +672,19 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                 aspect: Float(drawableSize.width / max(1.0, drawableSize.height)),
                 speed: cursorSpeed,
                 moving: cursorMoving,
-                damping: 0.966
+                damping: 0.978
             )
 
             compEnc.setComputePipelineState(simPipe)
-            compEnc.setTexture(prevTex, index: 0)
-            compEnc.setTexture(currTex, index: 1)
-            compEnc.setTexture(nextTex, index: 2)
+            compEnc.setTexture(srcTex, index: 0)
+            compEnc.setTexture(dstTex, index: 1)
             compEnc.setBytes(&simU, length: MemoryLayout<WaterSimUniforms>.stride, index: 0)
             let tg = MTLSize(width: 16, height: 16, depth: 1)
-            let grid = MTLSize(width: (waterW + 15) / 16, height: (waterH + 15) / 16, depth: 1)
+            let grid = MTLSize(width: (smokeW + 15) / 16, height: (smokeH + 15) / 16, depth: 1)
             compEnc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
             compEnc.endEncoding()
 
-            waterIdx = (waterIdx + 1) % 3
+            smokeIdx = (smokeIdx + 1) % 2
         }
 
         // Step 2: Render full-resolution 5K Metal wallpaper
@@ -606,8 +706,8 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
-        if waterTextures.count == 3 {
-            encoder.setFragmentTexture(waterTextures[(waterIdx + 1) % 3], index: 0)
+        if smokeTextures.count == 2 {
+            encoder.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         encoder.endEncoding()
