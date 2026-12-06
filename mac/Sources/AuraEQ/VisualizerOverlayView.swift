@@ -214,10 +214,12 @@ final class VisualizerOverlayView: NSView {
         let h = bounds.height
         let pal = PaletteColors.resolve(preset: cfg.wallpaperPreset, theme: cfg.colorTheme)
 
-        // Subtle drifting stardust & chorus shooting stars across the whole sky
+        // Subtle drifting stardust across shader wallpapers; shooting stars exclusively in Nebula
         if cfg.wallpaperPreset.shaderIndex >= 0 {
             drawAmbientMotes(ctx, pal: pal, treble: CGFloat(snap.treble))
-            drawShootingStars(ctx)
+            if cfg.wallpaperPreset == .alpine {
+                drawShootingStars(ctx)
+            }
         }
 
         // Draw visualizer when audio is active
@@ -385,23 +387,26 @@ final class VisualizerOverlayView: NSView {
     }
 
     private func updateShootingStars(dt: CGFloat, w: CGFloat, h: CGFloat, snapshot: AudioSnapshot, cfg: AuraConfig, pal: PaletteColors, time: CFTimeInterval) {
-        // Track rolling musical energy to detect chorus / climax peaks
+        // Shooting stars belong exclusively to the Nebula night sky
+        guard cfg.wallpaperPreset == .alpine else {
+            if !shootingStars.isEmpty { shootingStars.removeAll() }
+            return
+        }
+
+        // Track rolling musical energy to detect true chorus / climax peaks
         let energy = snapshot.bass * 0.55 + snapshot.mid * 0.45
-        energyAvg = energyAvg * 0.985 + energy * 0.015
+        energyAvg = energyAvg * 0.988 + energy * 0.012
 
         if snapshot.activeFade > 0.25 {
-            let isChorusClimax = energy > 0.44 && energy > energyAvg * 1.18 && (snapshot.beatTriggered || snapshot.beat > 0.78)
-            if isChorusClimax && (time - lastMeteorAt) > 1.35 {
+            let isChorusClimax = energy > 0.56 && energy > energyAvg * 1.28 && snapshot.beatTriggered
+            if isChorusClimax && (time - lastMeteorAt) > 14.0 {
                 lastMeteorAt = time
                 spawnShootingStar(w: w, h: h, pal: pal, intense: true)
-                if energy > 0.58 && Double.random(in: 0...1) < 0.45 {
-                    spawnShootingStar(w: w, h: h, pal: pal, intense: true)
-                }
             } else if nextAmbientMeteorAt == 0 {
-                nextAmbientMeteorAt = time + Double.random(in: 6.0...12.0)
+                nextAmbientMeteorAt = time + Double.random(in: 18.0...34.0)
             } else if time >= nextAmbientMeteorAt {
-                nextAmbientMeteorAt = time + Double.random(in: 9.0...16.0)
-                if (time - lastMeteorAt) > 3.0 {
+                nextAmbientMeteorAt = time + Double.random(in: 28.0...55.0)
+                if (time - lastMeteorAt) > 15.0 {
                     lastMeteorAt = time
                     spawnShootingStar(w: w, h: h, pal: pal, intense: false)
                 }
