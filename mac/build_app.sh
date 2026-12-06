@@ -58,15 +58,15 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# Code-sign the app bundle with a stable identity so macOS TCC remembers
-# System Audio Capture permission across launches and rebuilds.
+# Code-sign the app bundle with a stable identity (SHA-1 hash avoids UTF-8 CN issues)
+# so macOS TCC remembers System Audio Capture permission across launches and rebuilds.
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
   SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-    | awk -F'"' '/Developer ID Application|Apple Development/ {print $2; exit}')
+    | awk '/Developer ID Application|Apple Development/ {print $2; exit}')
 fi
 if [ -n "$SIGN_IDENTITY" ]; then
-  echo "Signing app bundle with: $SIGN_IDENTITY"
+  echo "Signing app bundle with identity: $SIGN_IDENTITY"
   codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.auraeq.desktop" "$APP_BUNDLE"
 else
   echo "No Apple Development certificate found; falling back to ad-hoc signing."
