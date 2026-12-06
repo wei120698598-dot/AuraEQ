@@ -59,7 +59,7 @@ enum ColorTheme: String, Codable, CaseIterable, Identifiable {
 }
 
 enum LyricStyle: String, Codable, CaseIterable, Identifiable {
-    case particle, wavetext, meteor, kinetic, cinema, neon, vertical
+    case particle, wavetext, meteor, kinetic, cinema, neon, vertical, brush
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -70,6 +70,7 @@ enum LyricStyle: String, Codable, CaseIterable, Identifiable {
         case .cinema: return "流光景深"
         case .neon: return "色散故障"
         case .vertical: return "竖排大字"
+        case .brush: return "墨韵书法"
         }
     }
 }
