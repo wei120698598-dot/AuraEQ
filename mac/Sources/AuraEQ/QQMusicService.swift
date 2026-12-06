@@ -500,6 +500,7 @@ final class QQMusicService: ObservableObject {
             }
             player.play()
             isPlaying = true
+            DesktopWallpaperManager.shared.setLyricsActive(true)
             updateNowPlayingInfo()
             startPlaybackClock()
         } else {
@@ -532,10 +533,12 @@ final class QQMusicService: ObservableObject {
         if isPlaying {
             player.pause()
             isPlaying = false
+            DesktopWallpaperManager.shared.setLyricsActive(false)
             savePlaybackState()
         } else {
             player.play()
             isPlaying = true
+            DesktopWallpaperManager.shared.setLyricsActive(true)
         }
         updateNowPlayingInfo()
     }

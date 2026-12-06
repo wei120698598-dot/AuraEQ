@@ -98,6 +98,8 @@ final class VisualizerOverlayView: NSView {
     private var lyricAge: CGFloat = 0
     private var lastParticleText = ""
     private var lastBoundsSize = CGSize.zero
+    private var lyricsActive: Bool = true
+    private var lyricFade: CGFloat = 1.0
 
     override var isFlipped: Bool { true }
 
@@ -120,6 +122,10 @@ final class VisualizerOverlayView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not implemented")
+    }
+
+    func setLyricsActive(_ active: Bool) {
+        lyricsActive = active
     }
 
     func setLyric(text: String, prev: String, next: String, song: String) {
@@ -183,6 +189,10 @@ final class VisualizerOverlayView: NSView {
             if shockwaves.count > 6 { shockwaves.removeFirst() }
         }
 
+        // Smoothly fade lyrics out when built-in player pauses, and back in on resume
+        let targetFade: CGFloat = lyricsActive ? 1.0 : 0.0
+        lyricFade += (targetFade - lyricFade) * min(1.0, CGFloat(dt) * 6.5)
+
         // Advance physics
         updateSparks(dt: CGFloat(dt))
         updateShockwaves(dt: CGFloat(dt))
@@ -235,9 +245,12 @@ final class VisualizerOverlayView: NSView {
             ctx.restoreGState()
         }
 
-        // Draw Lyrics
-        if cfg.showLyrics && (!lyricText.isEmpty || !lyricParticles.isEmpty) {
+        // Draw Lyrics (smoothly hidden when built-in player is paused)
+        if cfg.showLyrics && lyricFade > 0.01 && (!lyricText.isEmpty || !lyricParticles.isEmpty) {
+            ctx.saveGState()
+            ctx.setAlpha(lyricFade)
             drawLyrics(ctx, w: w, h: h, cfg: cfg, pal: pal)
+            ctx.restoreGState()
         }
     }
 
