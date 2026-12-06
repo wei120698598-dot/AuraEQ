@@ -1,0 +1,96 @@
+name: Release macOS Native App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift & Xcode toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Build native AuraEQ.app (arm64)
+        run: |
+          chmod +x mac/build_app.sh
+          ./mac/build_app.sh
+          codesign --verify --deep --strict mac/dist/AuraEQ.app
+
+      - name: Package DMG and ZIP
+        run: |
+          mkdir -p release-artifacts dmg-stage
+          cp -R mac/dist/AuraEQ.app dmg-stage/AuraEQ.app
+          ln -s /Applications dmg-stage/Applications
+
+          hdiutil create \
+            -volname "AuraEQ" \
+            -srcfolder dmg-stage \
+            -ov -format UDZO \
+            release-artifacts/AuraEQ-macOS-arm64.dmg
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            mac/dist/AuraEQ.app \
+            release-artifacts/AuraEQ-macOS-arm64.zip
+
+          (cd release-artifacts && shasum -a 256 AuraEQ-macOS-arm64.dmg AuraEQ-macOS-arm64.zip > SHA256SUMS.txt)
+          ls -lh release-artifacts
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+
+          cat > release-notes.md <<'NOTES'
+          ## AuraEQ — Native macOS Live Wallpaper & Audio Equalizer
+
+          Pure native **Swift + Metal + AppKit + CoreAudio Process Tap** desktop live wallpaper, 64-band real-time audio visualizer, 7 kinetic desktop lyric styles, and built-in QQ Music player.
+
+          ### Highlights
+          - **6 Native 5K Metal Shaders** (Nebula with 2D GPU smoke-parting interaction, Liquid Aurora, Cyber Horizon, Blackhole, Prism, Warp Tunnel + Transparent Overlay mode)
+          - **Zero Virtual Soundcard**: Native macOS 14.2+ CoreAudio Process Tap + Accelerate vDSP 64-band FFT
+          - **6 Visualizers + 7 Lyric Engines** (including 1350-particle glyph morphing, drifting stardust & chorus shooting stars)
+          - **Native Control Center Popover**: Zero Space switching, macOS hardware media keys (`F7/F8/F9`, AirPods, Control Center Now Playing), persistent playback history & exact progress resume
+
+          ### Installation (macOS 14.2+ Apple Silicon)
+          1. Download `AuraEQ-macOS-arm64.dmg`, open it, and drag **AuraEQ.app** into **Applications**.
+          2. Since cloud CI builds are ad-hoc signed, run this once in Terminal if macOS Gatekeeper blocks the first launch:
+             ```bash
+             xattr -cr /Applications/AuraEQ.app
+             ```
+          3. Launch **AuraEQ** from Applications and allow **System Audio Recording Only** when prompted.
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-artifacts/AuraEQ-macOS-arm64.dmg \
+              release-artifacts/AuraEQ-macOS-arm64.zip \
+              release-artifacts/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-artifacts/AuraEQ-macOS-arm64.dmg \
+              release-artifacts/AuraEQ-macOS-arm64.zip \
+              release-artifacts/SHA256SUMS.txt \
+              --title "AuraEQ $TAG" \
+              --notes-file release-notes.md
+          fi
