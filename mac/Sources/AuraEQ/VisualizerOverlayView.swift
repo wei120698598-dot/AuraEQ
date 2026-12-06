@@ -44,6 +44,30 @@ private struct LyricParticle {
     var active: Bool
 }
 
+private struct AmbientMote {
+    var x: CGFloat
+    var y: CGFloat
+    var vx: CGFloat
+    var vy: CGFloat
+    var size: CGFloat
+    var age: CGFloat
+    var maxAge: CGFloat
+    var phase: CGFloat
+    var colorIdx: Int
+}
+
+private struct ShootingStar {
+    var x: CGFloat
+    var y: CGFloat
+    var vx: CGFloat
+    var vy: CGFloat
+    var tailLen: CGFloat
+    var width: CGFloat
+    var life: CGFloat
+    var maxLife: CGFloat
+    var color: NSColor
+}
+
 /// Pure native Retina CoreGraphics overlay rendering all 6 visualizers + 7 lyric engines at 60fps.
 final class VisualizerOverlayView: NSView {
     private let barCount = 96
@@ -55,6 +79,11 @@ final class VisualizerOverlayView: NSView {
     private var shockwaves: [Shockwave] = []
     private var galaxy: [GalaxyNode] = []
     private var lyricParticles: [LyricParticle] = []
+    private var ambientMotes: [AmbientMote] = []
+    private var shootingStars: [ShootingStar] = []
+    private var energyAvg: Float = 0.22
+    private var lastMeteorAt: CFTimeInterval = 0
+    private var nextAmbientMeteorAt: CFTimeInterval = 0
 
     private var snap = AudioSnapshot()
     private var currentTime: CFTimeInterval = 0
@@ -157,6 +186,8 @@ final class VisualizerOverlayView: NSView {
         // Advance physics
         updateSparks(dt: CGFloat(dt))
         updateShockwaves(dt: CGFloat(dt))
+        updateAmbientMotes(dt: CGFloat(dt), w: w, h: h)
+        updateShootingStars(dt: CGFloat(dt), w: w, h: h, snapshot: snapshot, cfg: cfg, pal: pal, time: time)
         if cfg.lyricStyle == .particle {
             updateLyricParticles(dt: CGFloat(dt), beat: CGFloat(snapshot.beat), glow: CGFloat(cfg.bassGlow))
         }
@@ -172,6 +203,12 @@ final class VisualizerOverlayView: NSView {
         let w = bounds.width
         let h = bounds.height
         let pal = PaletteColors.resolve(preset: cfg.wallpaperPreset, theme: cfg.colorTheme)
+
+        // Subtle drifting stardust & chorus shooting stars across the whole sky
+        if cfg.wallpaperPreset.shaderIndex >= 0 {
+            drawAmbientMotes(ctx, pal: pal, treble: CGFloat(snap.treble))
+            drawShootingStars(ctx)
+        }
 
         // Draw visualizer when audio is active
         if snap.activeFade > 0.01 {
@@ -252,6 +289,164 @@ final class VisualizerOverlayView: NSView {
             shockwaves[i].life -= dt * 1.45
             if shockwaves[i].life <= 0 { shockwaves.remove(at: i) }
         }
+    }
+
+    // MARK: - Random Drifting Stardust & Chorus Shooting Stars
+    private func makeAmbientMote(w: CGFloat, h: CGFloat, randomAge: Bool) -> AmbientMote {
+        let maxAge = CGFloat.random(in: 5.5...12.0)
+        return AmbientMote(
+            x: CGFloat.random(in: 0...max(1, w)),
+            y: CGFloat.random(in: 0...max(1, h)),
+            vx: CGFloat.random(in: -14...14),
+            vy: CGFloat.random(in: -12...10),
+            size: CGFloat.random(in: 1.0...2.4),
+            age: randomAge ? CGFloat.random(in: 0...maxAge) : 0,
+            maxAge: maxAge,
+            phase: CGFloat.random(in: 0...(CGFloat.pi * 2)),
+            colorIdx: Int.random(in: 0...2)
+        )
+    }
+
+    private func updateAmbientMotes(dt: CGFloat, w: CGFloat, h: CGFloat) {
+        guard w > 10, h > 10 else { return }
+        let targetCount = 36
+        if ambientMotes.count < targetCount {
+            for _ in ambientMotes.count..<targetCount {
+                ambientMotes.append(makeAmbientMote(w: w, h: h, randomAge: true))
+            }
+        }
+        for i in 0..<ambientMotes.count {
+            ambientMotes[i].age += dt
+            let driftX = sin(CGFloat(currentTime) * 0.45 + ambientMotes[i].phase) * 6.0
+            let driftY = cos(CGFloat(currentTime) * 0.35 + ambientMotes[i].phase) * 5.0
+            ambientMotes[i].x += (ambientMotes[i].vx + driftX) * dt
+            ambientMotes[i].y += (ambientMotes[i].vy + driftY) * dt
+
+            if ambientMotes[i].age >= ambientMotes[i].maxAge ||
+                ambientMotes[i].x < -20 || ambientMotes[i].x > w + 20 ||
+                ambientMotes[i].y < -20 || ambientMotes[i].y > h + 20 {
+                ambientMotes[i] = makeAmbientMote(w: w, h: h, randomAge: false)
+            }
+        }
+    }
+
+    private func drawAmbientMotes(_ ctx: CGContext, pal: PaletteColors, treble: CGFloat) {
+        guard !ambientMotes.isEmpty else { return }
+        ctx.saveGState()
+        ctx.setBlendMode(.plusLighter)
+        let cols: [NSColor] = [.white, pal.c1, pal.c2]
+        for m in ambientMotes {
+            let t = m.age / m.maxAge
+            // Smooth fade-in and fade-out lifecycle
+            let env = sin(min(1, max(0, t)) * .pi)
+            let twinkle = 0.55 + 0.45 * sin(CGFloat(currentTime) * 2.2 + m.phase)
+            let alpha = env * twinkle * (0.28 + treble * 0.25)
+            guard alpha > 0.01 else { continue }
+            let r = m.size * (0.85 + treble * 0.25)
+            ctx.setFillColor(cols[m.colorIdx].withAlphaComponent(alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: m.x - r, y: m.y - r, width: r * 2, height: r * 2))
+        }
+        ctx.restoreGState()
+    }
+
+    private func spawnShootingStar(w: CGFloat, h: CGFloat, pal: PaletteColors, intense: Bool) {
+        guard shootingStars.count < 5, w > 100, h > 100 else { return }
+        let fromLeft = Bool.random()
+        let startX = fromLeft ? CGFloat.random(in: w * 0.05...w * 0.65) : CGFloat.random(in: w * 0.35...w * 0.95)
+        let startY = CGFloat.random(in: h * 0.02...h * 0.36)
+        let angleDeg = fromLeft ? CGFloat.random(in: 18...38) : CGFloat.random(in: 142...162)
+        let rad = angleDeg * .pi / 180.0
+        let speed = CGFloat.random(in: intense ? 780...1180 : 580...880)
+        let tint: NSColor = [NSColor.white, pal.c1, pal.c2].randomElement() ?? .white
+        shootingStars.append(ShootingStar(
+            x: startX,
+            y: startY,
+            vx: cos(rad) * speed,
+            vy: sin(rad) * speed,
+            tailLen: CGFloat.random(in: intense ? 140...240 : 100...175),
+            width: intense ? CGFloat.random(in: 1.6...2.4) : CGFloat.random(in: 1.2...1.8),
+            life: 1.0,
+            maxLife: CGFloat.random(in: 0.65...1.1),
+            color: tint
+        ))
+    }
+
+    private func updateShootingStars(dt: CGFloat, w: CGFloat, h: CGFloat, snapshot: AudioSnapshot, cfg: AuraConfig, pal: PaletteColors, time: CFTimeInterval) {
+        // Track rolling musical energy to detect chorus / climax peaks
+        let energy = snapshot.bass * 0.55 + snapshot.mid * 0.45
+        energyAvg = energyAvg * 0.985 + energy * 0.015
+
+        if snapshot.activeFade > 0.25 {
+            let isChorusClimax = energy > 0.44 && energy > energyAvg * 1.18 && (snapshot.beatTriggered || snapshot.beat > 0.78)
+            if isChorusClimax && (time - lastMeteorAt) > 1.35 {
+                lastMeteorAt = time
+                spawnShootingStar(w: w, h: h, pal: pal, intense: true)
+                if energy > 0.58 && Double.random(in: 0...1) < 0.45 {
+                    spawnShootingStar(w: w, h: h, pal: pal, intense: true)
+                }
+            } else if nextAmbientMeteorAt == 0 {
+                nextAmbientMeteorAt = time + Double.random(in: 6.0...12.0)
+            } else if time >= nextAmbientMeteorAt {
+                nextAmbientMeteorAt = time + Double.random(in: 9.0...16.0)
+                if (time - lastMeteorAt) > 3.0 {
+                    lastMeteorAt = time
+                    spawnShootingStar(w: w, h: h, pal: pal, intense: false)
+                }
+            }
+        }
+
+        for i in stride(from: shootingStars.count - 1, through: 0, by: -1) {
+            shootingStars[i].x += shootingStars[i].vx * dt
+            shootingStars[i].y += shootingStars[i].vy * dt
+            shootingStars[i].life -= dt / shootingStars[i].maxLife
+            if shootingStars[i].life <= 0 {
+                shootingStars.remove(at: i)
+            }
+        }
+    }
+
+    private func drawShootingStars(_ ctx: CGContext) {
+        guard !shootingStars.isEmpty else { return }
+        ctx.saveGState()
+        ctx.setBlendMode(.plusLighter)
+        let cs = CGColorSpaceCreateDeviceRGB()
+
+        for s in shootingStars {
+            let env = sin(min(1, max(0, 1 - s.life)) * .pi)
+            guard env > 0.01 else { continue }
+            let spd = max(1, hypot(s.vx, s.vy))
+            let dx = s.vx / spd
+            let dy = s.vy / spd
+            let len = s.tailLen * (0.45 + 0.55 * env)
+            let head = CGPoint(x: s.x, y: s.y)
+            let tail = CGPoint(x: s.x - dx * len, y: s.y - dy * len)
+
+            // Tapered luminous meteor streak
+            let colors: [CGColor] = [
+                NSColor.white.withAlphaComponent(0.92 * env).cgColor,
+                s.color.withAlphaComponent(0.45 * env).cgColor,
+                s.color.withAlphaComponent(0.0).cgColor
+            ]
+            if let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: [0.0, 0.35, 1.0]) {
+                ctx.saveGState()
+                let perpX = -dy * s.width * 0.5
+                let perpY = dx * s.width * 0.5
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: head.x + perpX, y: head.y + perpY))
+                ctx.addLine(to: CGPoint(x: head.x - perpX, y: head.y - perpY))
+                ctx.addLine(to: tail)
+                ctx.closePath()
+                ctx.clip()
+                ctx.drawLinearGradient(grad, start: head, end: tail, options: [])
+                ctx.restoreGState()
+            }
+
+            // Crisp soft starhead glow
+            let hr = s.width * 1.45
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.95 * env).cgColor)
+            ctx.fillEllipse(in: CGRect(x: head.x - hr, y: head.y - hr, width: hr * 2, height: hr * 2))
+        }
+        ctx.restoreGState()
     }
 
     private func drawSparks(_ ctx: CGContext) {
