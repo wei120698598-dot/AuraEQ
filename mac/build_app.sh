@@ -25,11 +25,6 @@ if [ -f "$ROOT_DIR/../src-tauri/icons/icon.png" ]; then
   cp "$ROOT_DIR/../src-tauri/icons/icon.png" "$APP_BUNDLE/Contents/Resources/icon.png"
 fi
 
-# Copy bundled open-source calligraphy font if present
-if [ -f "$ROOT_DIR/Resources/MaShanZheng-Regular.ttf" ]; then
-  cp "$ROOT_DIR/Resources/MaShanZheng-Regular.ttf" "$APP_BUNDLE/Contents/Resources/MaShanZheng-Regular.ttf"
-fi
-
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
