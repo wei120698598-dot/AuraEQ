@@ -570,7 +570,9 @@ final class VisualizerOverlayView: NSView {
 
         for y in stride(from: 0, to: boxH, by: step) {
             for x in stride(from: 0, to: boxW, by: step) {
-                let a = pixels[((boxH - 1 - y) * boxW + x) * 4 + 3]
+                // CGContext bitmap memory is top-down (row 0 = top of glyph),
+                // matching VisualizerOverlayView's isFlipped = true coordinate space.
+                let a = pixels[(y * boxW + x) * 4 + 3]
                 if a > 120 {
                     targets.append(CGPoint(x: ox + CGFloat(x), y: oy + CGFloat(y)))
                 }
