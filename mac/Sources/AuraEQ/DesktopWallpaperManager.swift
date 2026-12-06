@@ -113,6 +113,14 @@ final class DesktopWallpaperManager {
         }
     }
 
+    func setLyricsActive(_ active: Bool) {
+        DispatchQueue.main.async {
+            for s in self.surfaces {
+                s.overlayView.setLyricsActive(active)
+            }
+        }
+    }
+
     private func startRenderLoop() {
         frameTimer?.invalidate()
         lastFrameAt = CACurrentMediaTime()
