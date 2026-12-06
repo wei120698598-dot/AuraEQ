@@ -86,67 +86,61 @@ static float fbm(float2 p) {
 static float3 renderNebula(float2 uv, constant Uniforms& u, constant float4* trail) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float t = u.time * 0.14;
 
-    // Hydrodynamic "blade slicing through water" wake along the cursor ribbon trail
+    // Pure fluid parting along the cursor ribbon: strictly perpendicular to each segment
+    // (no radial endpoint caps, no drawn neon lines — only natural nebula distortion & subtle water-surface glint)
     float2 wakeDisp = float2(0.0);
-    float cutCore = 0.0;
-    float crestGlow = 0.0;
-    float wakeTurb = 0.0;
+    float wakeSheen = 0.0;
 
     for (int i = 0; i < 15; i++) {
         float4 a = trail[i];
         float4 b = trail[i + 1];
-        float segEnergy = max(a.z, b.z);
-        if (segEnergy < 0.005) continue;
+        float segEnergy = min(a.z, b.z);
+        if (segEnergy < 0.008) continue;
 
         float2 ap = (a.xy - 0.5) * float2(aspect, 1.0);
         float2 bp = (b.xy - 0.5) * float2(aspect, 1.0);
         float2 ba = bp - ap;
         float segLen = length(ba);
-        if (segLen < 0.0004) continue;
+        if (segLen < 0.001) continue;
 
-        float2 pa = p - ap;
-        float h = clamp(dot(pa, ba) / (segLen * segLen), 0.0, 1.0);
-        float2 closest = ap + ba * h;
-        float2 diff = p - closest;
-        float d = length(diff);
-
-        // Energy & age along this point of the ribbon (tip = crisp, tail = spreading wake)
-        float e = mix(a.z, b.z, h);
-        float age = 1.0 - e;
         float2 dir = ba / segLen;
         float2 perp = float2(-dir.y, dir.x);
-        float signedSide = dot(diff, perp);
-        float sideSign = signedSide >= 0.0 ? 1.0 : -1.0;
+        float2 pa = p - ap;
 
-        // Wake spreads wider like water ripples as it ages
-        float wakeWidth = 0.016 + age * 0.055;
-        float falloff = exp(-(d * d) / max(0.00015, wakeWidth * wakeWidth));
+        // Project strictly along segment; fade smoothly at ends so no circular caps ever form
+        float proj = dot(pa, dir) / segLen;
+        if (proj < -0.15 || proj > 1.15) continue;
+        float endMask = smoothstep(-0.15, 0.15, proj) * smoothstep(1.15, 0.85, proj);
 
-        // Part the cosmic fluid outward perpendicular to the blade + subtle drag along the cut
-        float partProfile = (d / max(0.004, wakeWidth)) * exp(-d / wakeWidth);
-        wakeDisp += perp * sideSign * partProfile * e * 0.14 - dir * falloff * e * 0.035;
-        wakeTurb = max(wakeTurb, falloff * e);
+        float signedPerp = dot(pa, perp);
+        float absPerp = abs(signedPerp);
+        float sideSign = signedPerp >= 0.0 ? 1.0 : -1.0;
 
-        // Razor-sharp silver-cyan filament at the fresh cut center
-        float bladeLine = exp(-d * (145.0 - age * 75.0)) * e * e;
-        cutCore = max(cutCore, bladeLine);
+        float e = mix(a.z, b.z, clamp(proj, 0.0, 1.0)) * endMask;
+        float age = 1.0 - clamp(mix(a.z, b.z, clamp(proj, 0.0, 1.0)), 0.0, 1.0);
 
-        // Twin spreading water-crest ripples flanking the cut (V-wake ridges)
-        float ridgeDist = 0.008 + age * 0.048;
-        float ridge = exp(-abs(d - ridgeDist) * (72.0 - age * 30.0)) * e * (1.0 - age * 0.45);
-        crestGlow = max(crestGlow, ridge);
+        // Soft, organic fluid-parting profile that widens gently and dissolves
+        float wakeWidth = 0.022 + age * 0.052;
+        float uNorm = absPerp / wakeWidth;
+        float lateralWave = uNorm * exp(-uNorm * uNorm * 1.15);
+        float centerFalloff = exp(-uNorm * uNorm * 2.2);
+
+        wakeDisp += perp * sideSign * lateralWave * e * 0.085 - dir * centerFalloff * e * 0.028;
+        wakeSheen = max(wakeSheen, lateralWave * e);
     }
 
-    float2 wp = p - wakeDisp;
-    float t = u.time * 0.14;
+    // Modulate the fluid wake with subtle organic noise so it ripples like real liquid/nebula
+    float organic = 0.72 + 0.55 * noise2d(p * 12.0 + float2(t * 2.5, -t * 1.8));
+    float2 wp = p - wakeDisp * organic;
     float r = length(p);
 
     float2 q = float2(
         fbm(wp * 1.6 + float2(t, -t * 0.6)),
         fbm(wp * 1.6 + float2(-t * 0.7, t * 0.9) + 4.2)
     );
-    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow + wakeTurb * 0.55) + float2(t * 0.3));
+    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow + wakeSheen * 0.25) + float2(t * 0.3));
 
     float3 cDeep = float3(0.015, 0.025, 0.065);
     float3 cCyan = float3(0.08, 0.68, 0.86);
@@ -157,23 +151,21 @@ static float3 renderNebula(float2 uv, constant Uniforms& u, constant float4* tra
     col = mix(col, cCyan, smoothstep(0.35, 0.85, q.x) * 0.75);
     col = mix(col, cMagenta, smoothstep(0.45, 0.92, q.y) * (0.35 + u.mid * 0.45));
 
-    // Luminous water-slice edge + twin refracted wake crests
-    float3 sliceCol = mix(float3(0.72, 0.96, 1.0), float3(1.0, 0.98, 1.0), cutCore);
-    col += sliceCol * cutCore * 0.85;
-    col += mix(cCyan, cMagenta, q.y) * crestGlow * (0.55 + f * 0.65);
+    // Very subtle water-surface caustic sheen along the parted nebula edge (no harsh lines)
+    col += mix(cCyan, float3(0.85, 0.96, 1.0), 0.35) * wakeSheen * (0.12 + f * 0.22) * organic;
 
     float core = exp(-r * (2.6 - u.bass * 0.8 * u.glow));
     col += (cCyan * 0.45 + cViolet * 0.55) * core * (0.28 + (u.bass * 0.65 + u.beat * 0.55) * u.glow);
 
-    // Stars gently part along the wake and shimmer at the crests
-    float2 starUv = uv - wakeDisp * float2(1.0 / aspect, 1.0) * 0.18;
+    // Stars gently part along the wake
+    float2 starUv = uv - wakeDisp * float2(1.0 / aspect, 1.0) * 0.14;
     float2 starGrid = floor(starUv * float2(220.0, 140.0));
     float starRnd = hash21(starGrid);
     if (starRnd > 0.991) {
         float2 cellUv = fract(starUv * float2(220.0, 140.0)) - 0.5;
         float d = length(cellUv);
         float twinkle = 0.55 + 0.45 * sin(u.time * (2.0 + starRnd * 5.0) + starRnd * 40.0);
-        float nearBoost = 1.0 + (crestGlow + cutCore) * 1.6;
+        float nearBoost = 1.0 + wakeSheen * 0.75;
         col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * nearBoost;
     }
 
