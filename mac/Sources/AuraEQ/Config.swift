@@ -1,0 +1,233 @@
+import Foundation
+import AppKit
+import simd
+
+enum VisualizerStyle: String, Codable, CaseIterable, Identifiable {
+    case bars, radial, wave, galaxy, mirror, orbit
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .bars: return "镜面柱状"
+        case .radial: return "双环星环"
+        case .wave: return "流体声波"
+        case .galaxy: return "星系粒子"
+        case .mirror: return "对称脉冲"
+        case .orbit: return "全息轨道"
+        }
+    }
+}
+
+enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
+    case alpine, amber, aurora, blackhole, prism, tunnel, transparent
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .alpine: return "星云"
+        case .amber: return "极光"
+        case .aurora: return "地平线"
+        case .blackhole: return "黑洞"
+        case .prism: return "棱镜"
+        case .tunnel: return "隧道"
+        case .transparent: return "透明"
+        }
+    }
+    var shaderIndex: Int32 {
+        switch self {
+        case .alpine: return 0
+        case .amber: return 1
+        case .aurora: return 2
+        case .blackhole: return 3
+        case .prism: return 4
+        case .tunnel: return 5
+        case .transparent: return -1
+        }
+    }
+}
+
+enum ColorTheme: String, Codable, CaseIterable, Identifiable {
+    case auto, cyber, sunset, emerald, ice
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .cyber: return "赛博"
+        case .sunset: return "落日"
+        case .emerald: return "青翠"
+        case .ice: return "冰川"
+        }
+    }
+}
+
+enum LyricStyle: String, Codable, CaseIterable, Identifiable {
+    case particle, wavetext, meteor, kinetic, cinema, neon, vertical
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .particle: return "粒子重组"
+        case .wavetext: return "声波冲浪"
+        case .meteor: return "流星弹幕"
+        case .kinetic: return "逐字弹跳"
+        case .cinema: return "流光景深"
+        case .neon: return "色散故障"
+        case .vertical: return "竖排大字"
+        }
+    }
+}
+
+struct PaletteColors {
+    let c1: NSColor
+    let c2: NSColor
+    let c3: NSColor
+
+    static func resolve(preset: WallpaperPreset, theme: ColorTheme) -> PaletteColors {
+        switch theme {
+        case .cyber:
+            return PaletteColors(c1: hex(0x36F1FF), c2: hex(0x8B7DFF), c3: hex(0xFF4D9E))
+        case .sunset:
+            return PaletteColors(c1: hex(0xFFD166), c2: hex(0xFF7B54), c3: hex(0xF72585))
+        case .emerald:
+            return PaletteColors(c1: hex(0x34F5C5), c2: hex(0x06B6D4), c3: hex(0x3B82F6))
+        case .ice:
+            return PaletteColors(c1: hex(0xF8FAFC), c2: hex(0x7DD3FC), c3: hex(0x818CF8))
+        case .auto:
+            switch preset {
+            case .blackhole:
+                return PaletteColors(c1: hex(0xFFD166), c2: hex(0xFF7B54), c3: hex(0x38BDF8))
+            case .prism:
+                return PaletteColors(c1: hex(0xF472B6), c2: hex(0x38BDF8), c3: hex(0xA78BFA))
+            case .tunnel:
+                return PaletteColors(c1: hex(0x22F5E6), c2: hex(0xA855F7), c3: hex(0xFF3D8B))
+            default:
+                return PaletteColors(c1: hex(0x36F1FF), c2: hex(0x8B7DFF), c3: hex(0xFF4D9E))
+            }
+        }
+    }
+
+    static func hex(_ v: UInt32) -> NSColor {
+        NSColor(
+            red: CGFloat((v >> 16) & 0xFF) / 255.0,
+            green: CGFloat((v >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(v & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
+
+struct AuraConfig: Codable, Equatable {
+    var enabled: Bool = true
+    var style: VisualizerStyle = .bars
+    var wallpaperPreset: WallpaperPreset = .alpine
+    var colorTheme: ColorTheme = .auto
+    var lyricStyle: LyricStyle = .particle
+    var opacity: Double = 0.92
+    var sensitivity: Double = 1.35
+    var bassGlow: Double = 0.80
+    var showLyrics: Bool = true
+    var qqCookie: String = ""
+}
+
+final class ConfigStore: ObservableObject {
+    static let shared = ConfigStore()
+
+    @Published var config: AuraConfig {
+        didSet { save() }
+    }
+
+    private let fileURL: URL
+
+    private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("AuraEQ", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("config.json")
+
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(AuraConfig.self, from: data) {
+            self.config = decoded
+        } else {
+            self.config = AuraConfig()
+        }
+    }
+
+    func save() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        if let data = try? encoder.encode(config) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+}
+
+enum LaunchAgentManager {
+    private static let label = "com.auraeq.desktop"
+
+    private static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static func isEnabled() -> Bool {
+        FileManager.default.fileExists(atPath: plistURL.path)
+    }
+
+    @discardableResult
+    static func setEnabled(_ enable: Bool) -> Bool {
+        let uid = getuid()
+        let domain = "gui/\(uid)"
+        let service = "\(domain)/\(label)"
+
+        if !enable {
+            runLaunchctl(["bootout", service])
+            try? FileManager.default.removeItem(at: plistURL)
+            return false
+        }
+
+        let dir = plistURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let installedPath = "/Applications/AuraEQ.app/Contents/MacOS/AuraEQ"
+        let exePath = FileManager.default.fileExists(atPath: installedPath)
+            ? installedPath
+            : (Bundle.main.executablePath ?? installedPath)
+
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(label)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(exePath)</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <dict>
+                <key>SuccessfulExit</key>
+                <false/>
+            </dict>
+            <key>ThrottleInterval</key>
+            <integer>3</integer>
+            <key>ProcessType</key>
+            <string>Interactive</string>
+        </dict>
+        </plist>
+        """
+        try? plist.write(to: plistURL, atomically: true, encoding: .utf8)
+        runLaunchctl(["bootout", service])
+        runLaunchctl(["bootstrap", domain, plistURL.path])
+        return true
+    }
+
+    private static func runLaunchctl(_ args: [String]) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = args
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+}

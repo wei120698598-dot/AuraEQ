@@ -1,0 +1,422 @@
+import SwiftUI
+
+struct MenuBarPopoverView: View {
+    @ObservedObject var store = ConfigStore.shared
+    @ObservedObject var music = QQMusicService.shared
+    @ObservedObject var audio = AudioTapEngine.shared
+
+    @State private var selectedTab: Int = 0
+    @State private var searchText: String = ""
+    @State private var autostartEnabled: Bool = LaunchAgentManager.isEnabled()
+    @State private var surpriseIdx: Int = 0
+
+    let onClose: () -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            // Top bar
+            HStack(spacing: 8) {
+                Picker("", selection: $selectedTab) {
+                    Text("音乐").tag(0)
+                    Text("视觉").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 128)
+
+                Spacer()
+
+                Toggle("", isOn: $store.config.enabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .help("开启/关闭桌面动态壁纸")
+            }
+
+            if selectedTab == 0 {
+                musicTab
+            } else {
+                visualTab
+            }
+
+            Divider().opacity(0.35)
+
+            HStack {
+                Text(audio.statusText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("退出 AuraEQ", action: onQuit)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.red.opacity(0.85))
+            }
+        }
+        .padding(14)
+        .frame(width: 360, height: 560)
+    }
+
+    // MARK: - Music Tab
+    private var musicTab: some View {
+        VStack(spacing: 8) {
+            // Search & Account row
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("搜索歌曲或歌手", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .onSubmit {
+                            Task { await music.search(searchText) }
+                        }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+
+                Button(music.isLoggedIn ? "切换" : "登录") {
+                    onClose()
+                    music.openLoginWindow()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if music.isLoggedIn {
+                    Button("登出") { music.logout() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+
+                Button {
+                    Task { await music.loadPlaylists() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("刷新歌单")
+            }
+
+            HStack {
+                Text(music.isLoggedIn ? "已登录 QQ 音乐 · \(music.userUin)" : "未登录 · 扫码同步个人歌单与 VIP")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            // Playlist chips
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(music.playlists) { pl in
+                        let active = pl.id == music.activePlaylistId
+                        Button(pl.name) {
+                            Task { await music.selectPlaylist(pl) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            active ? Color.primary.opacity(0.88) : Color.primary.opacity(0.07),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                        .foregroundStyle(active ? Color(NSColor.windowBackgroundColor) : .primary)
+                    }
+                }
+            }
+
+            // Song list header
+            HStack {
+                Text(music.listTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !music.queue.isEmpty {
+                    Text(music.totalSongs > music.queue.count ? "\(music.queue.count) / \(music.totalSongs) 首" : "\(music.queue.count) 首")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            // Song list
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if music.queue.isEmpty {
+                        Text(music.isLoadingList ? "正在加载…" : "选择歌单或搜索歌曲")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 36)
+                    } else {
+                        ForEach(Array(music.queue.enumerated()), id: \.offset) { idx, song in
+                            let isCurr = idx == music.currentIndex
+                            Button {
+                                Task { await music.playIndex(idx) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(isCurr ? "▶" : String(format: "%02d", idx + 1))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(isCurr ? .green : .secondary)
+                                        .frame(width: 18)
+                                    Text(song.name)
+                                        .font(.system(size: 12, weight: isCurr ? .semibold : .regular))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(song.singer)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 96, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .background(isCurr ? Color.primary.opacity(0.11) : Color.clear)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider().opacity(0.2)
+                        }
+
+                        if music.hasMore {
+                            Button {
+                                Task { await music.loadMore() }
+                            } label: {
+                                Text(music.isLoadingList ? "加载中…" : "加载更多 (\(music.queue.count)/\(music.totalSongs))")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.primary.opacity(0.08), lineWidth: 0.5))
+
+            if !music.notice.isEmpty {
+                Text(music.notice)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // Native Playback Deck
+            VStack(spacing: 7) {
+                HStack {
+                    Text(music.currentSong.map { "\($0.name) - \($0.singer)" } ?? "未在播放")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(fmtTime(music.currentTime)) / \(fmtTime(music.duration))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                GeometryReader { geo in
+                    let pct = music.duration > 0 ? min(1, max(0, music.currentTime / music.duration)) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.primary.opacity(0.16)).frame(height: 3.5)
+                        Capsule().fill(.primary).frame(width: geo.size.width * pct, height: 3.5)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { loc in
+                        music.seek(to: Double(loc.x / max(1, geo.size.width)))
+                    }
+                }
+                .frame(height: 8)
+
+                HStack(spacing: 10) {
+                    Button {
+                        music.playMode = music.playMode.next
+                    } label: {
+                        Image(systemName: music.playMode.iconName)
+                            .font(.system(size: 12))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help(music.playMode.tooltip)
+
+                    Spacer()
+
+                    Button { music.playPrev() } label: {
+                        Image(systemName: "backward.fill").font(.system(size: 13))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { music.togglePlayPause() } label: {
+                        Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color(NSColor.windowBackgroundColor))
+                            .frame(width: 28, height: 28)
+                            .background(.primary, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { music.playNext() } label: {
+                        Image(systemName: "forward.fill").font(.system(size: 13))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Slider(value: $music.volume, in: 0...1)
+                            .controlSize(.mini)
+                            .frame(width: 62)
+                    }
+                }
+            }
+            .padding(10)
+            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11))
+        }
+    }
+
+    // MARK: - Visuals Tab
+    private var visualTab: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 10) {
+                // Visualizer style
+                groupCard(title: "频谱样式", trailing: AnyView(
+                    Button("随机搭配") { applySurprise() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                )) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 3), spacing: 5) {
+                        ForEach(VisualizerStyle.allCases) { style in
+                            selectChip(style.label, active: store.config.style == style) {
+                                store.config.style = style
+                            }
+                        }
+                    }
+                }
+
+                // 5K Metal Shaders
+                groupCard(title: "背景着色器") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
+                        ForEach(WallpaperPreset.allCases) { preset in
+                            selectChip(preset.label, active: store.config.wallpaperPreset == preset) {
+                                store.config.wallpaperPreset = preset
+                            }
+                        }
+                    }
+                }
+
+                // Palette & Lyrics
+                groupCard(title: "配色与歌词", trailing: AnyView(
+                    Toggle("显示歌词", isOn: $store.config.showLyrics)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.system(size: 11))
+                )) {
+                    HStack(spacing: 5) {
+                        ForEach(ColorTheme.allCases) { theme in
+                            selectChip(theme.label, active: store.config.colorTheme == theme) {
+                                store.config.colorTheme = theme
+                            }
+                        }
+                    }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
+                        ForEach(LyricStyle.allCases) { ls in
+                            selectChip(ls.label, active: store.config.lyricStyle == ls) {
+                                store.config.lyricStyle = ls
+                            }
+                        }
+                    }
+                }
+
+                // Sliders
+                groupCard(title: "参数微调") {
+                    sliderRow("透明度", value: $store.config.opacity, range: 0.2...1.0, text: "\(Int(store.config.opacity * 100))%")
+                    sliderRow("灵敏度", value: $store.config.sensitivity, range: 0.5...2.5, text: String(format: "%.2fx", store.config.sensitivity))
+                    sliderRow("低音发光", value: $store.config.bassGlow, range: 0...1.0, text: "\(Int(store.config.bassGlow * 100))%")
+                }
+
+                HStack {
+                    Toggle("开机自启与异常守护 (LaunchAgent)", isOn: $autostartEnabled)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.system(size: 11.5))
+                        .onChange(of: autostartEnabled) { _, newVal in
+                            autostartEnabled = LaunchAgentManager.setEnabled(newVal)
+                        }
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private func groupCard<Content: View>(title: String, trailing: AnyView? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let trailing { trailing }
+            }
+            content()
+        }
+        .padding(10)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 11))
+    }
+
+    private func selectChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: active ? .semibold : .regular))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(active ? Color.primary.opacity(0.9) : Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                .foregroundStyle(active ? Color(NSColor.windowBackgroundColor) : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 48, alignment: .leading)
+            Slider(value: value, in: range)
+                .controlSize(.mini)
+            Text(text)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 36, alignment: .trailing)
+        }
+    }
+
+    private func applySurprise() {
+        let combos: [(WallpaperPreset, VisualizerStyle, ColorTheme, LyricStyle)] = [
+            (.blackhole, .orbit, .sunset, .particle),
+            (.tunnel, .galaxy, .cyber, .meteor),
+            (.prism, .mirror, .ice, .wavetext),
+            (.alpine, .bars, .cyber, .particle),
+            (.aurora, .wave, .sunset, .neon),
+            (.amber, .radial, .emerald, .vertical),
+        ]
+        let c = combos[surpriseIdx % combos.count]
+        surpriseIdx += 1
+        store.config.wallpaperPreset = c.0
+        store.config.style = c.1
+        store.config.colorTheme = c.2
+        store.config.lyricStyle = c.3
+    }
+
+    private func fmtTime(_ sec: Double) -> String {
+        guard sec.isFinite && sec > 0 else { return "00:00" }
+        let s = Int(sec)
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+}
