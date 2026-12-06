@@ -4,6 +4,9 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/bin/
+mac/.build/
+mac/dist/
+mac/.swiftpm/
 
 # OS & editor files
 .DS_Store

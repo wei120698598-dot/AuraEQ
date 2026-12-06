@@ -1,0 +1,576 @@
+import Foundation
+import AVFoundation
+import AppKit
+import WebKit
+
+struct QqSong: Identifiable, Equatable {
+    let mid: String
+    let name: String
+    let singer: String
+    var id: String { mid }
+}
+
+struct QqPlaylist: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let count: Int
+}
+
+struct LrcLine {
+    let time: Double
+    let text: String
+}
+
+enum PlayMode {
+    case list, shuffle, single
+    var next: PlayMode {
+        switch self {
+        case .list: return .shuffle
+        case .shuffle: return .single
+        case .single: return .list
+        }
+    }
+    var iconName: String {
+        switch self {
+        case .list: return "repeat"
+        case .shuffle: return "shuffle"
+        case .single: return "repeat.1"
+        }
+    }
+    var tooltip: String {
+        switch self {
+        case .list: return "列表循环"
+        case .shuffle: return "随机播放"
+        case .single: return "单曲循环"
+        }
+    }
+}
+
+@MainActor
+final class QQMusicService: ObservableObject {
+    static let shared = QQMusicService()
+
+    @Published var playlists: [QqPlaylist] = []
+    @Published var activePlaylistId: String = ""
+    @Published var listTitle: String = "歌单"
+    @Published var queue: [QqSong] = []
+    @Published var totalSongs: Int = 0
+    @Published var hasMore: Bool = false
+    @Published var isLoadingList: Bool = false
+
+    @Published var currentIndex: Int = -1
+    @Published var isPlaying: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var volume: Float = 0.8 {
+        didSet { player.volume = volume }
+    }
+    @Published var playMode: PlayMode = .list
+    @Published var notice: String = ""
+
+    @Published var isLoggedIn: Bool = false
+    @Published var userUin: String = ""
+
+    private var activeSearchQuery: String = ""
+    private var activeSearchPage: Int = 1
+
+    private let player = AVPlayer()
+    private var endObserver: Any?
+    private var lrcLines: [LrcLine] = []
+    private var lastLrcIdx: Int = -2
+    private var tickTimer: Timer?
+    private var usingFallbackClock = false
+    private var fallbackStartAt: CFTimeInterval = 0
+
+    private var loginWindow: NSWindow?
+    private var loginWebView: WKWebView?
+    private var loginTimer: Timer?
+
+    private init() {
+        player.volume = volume
+        refreshLoginState()
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.playNext(fromEnded: true)
+            }
+        }
+        Task {
+            await loadPlaylists()
+        }
+    }
+
+    var currentSong: QqSong? {
+        guard currentIndex >= 0 && currentIndex < queue.count else { return nil }
+        return queue[currentIndex]
+    }
+
+    func refreshLoginState() {
+        let ck = ConfigStore.shared.config.qqCookie
+        isLoggedIn = Self.hasAuthCookie(ck)
+        userUin = isLoggedIn ? Self.extractUin(ck) : ""
+    }
+
+    func logout() {
+        ConfigStore.shared.config.qqCookie = ""
+        refreshLoginState()
+        Task { await loadPlaylists() }
+    }
+
+    // MARK: - 1-Click Native QR Login Window with Automatic WKHTTPCookieStore Capture
+    func openLoginWindow() {
+        if let existing = loginWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "登录 QQ 音乐 — 登录成功后自动关闭"
+        win.center()
+        win.isReleasedWhenClosed = false
+
+        let webCfg = WKWebViewConfiguration()
+        webCfg.websiteDataStore = .default()
+        let webView = WKWebView(frame: win.contentView!.bounds, configuration: webCfg)
+        webView.autoresizingMask = [.width, .height]
+        win.contentView?.addSubview(webView)
+
+        if let url = URL(string: "https://y.qq.com/n/ryqq/profile") {
+            webView.load(URLRequest(url: url))
+        }
+
+        self.loginWindow = win
+        self.loginWebView = webView
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        loginTimer?.invalidate()
+        loginTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollLoginCookies()
+            }
+        }
+    }
+
+    private func pollLoginCookies() {
+        guard let win = loginWindow, win.isVisible, let webView = loginWebView else {
+            loginTimer?.invalidate()
+            loginTimer = nil
+            loginWindow = nil
+            loginWebView = nil
+            return
+        }
+
+        // Native async WKHTTPCookieStore read — captures all qq.com cookies including HttpOnly qm_keyst!
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            let qqCookies = cookies.filter { $0.domain.contains("qq.com") }
+            let header = qqCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            if Self.hasAuthCookie(header) {
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    ConfigStore.shared.config.qqCookie = header
+                    self.refreshLoginState()
+                    self.loginTimer?.invalidate()
+                    self.loginTimer = nil
+                    self.loginWindow?.close()
+                    self.loginWindow = nil
+                    self.loginWebView = nil
+                    await self.loadPlaylists()
+                }
+            }
+        }
+    }
+
+    // MARK: - Playlists & Search (100% Async URLSession)
+    func loadPlaylists() async {
+        var result: [QqPlaylist] = []
+        let cookie = ConfigStore.shared.config.qqCookie
+
+        if Self.hasAuthCookie(cookie) {
+            let uin = Self.extractUin(cookie)
+            if let url = URL(string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&reqfrom=1&userid=\(uin)&format=json"),
+               let data = await fetchData(url: url, cookie: cookie),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = json["data"] as? [String: Any] {
+                if let mymusic = d["mymusic"] as? [[String: Any]] {
+                    for m in mymusic {
+                        let id = Self.idString(m["id"])
+                        let title = (m["title"] as? String) ?? "我喜欢"
+                        let cnt = (m["num0"] as? Int) ?? 0
+                        if !id.isEmpty && id != "0" {
+                            result.append(QqPlaylist(id: id, name: title, count: cnt))
+                        }
+                    }
+                }
+                if let mydiss = (d["mydiss"] as? [String: Any])?["list"] as? [[String: Any]] {
+                    for item in mydiss {
+                        let id = Self.idString(item["dissid"])
+                        let title = (item["title"] as? String) ?? ""
+                        if !id.isEmpty && !title.isEmpty {
+                            result.append(QqPlaylist(id: id, name: title, count: 0))
+                        }
+                    }
+                }
+            }
+        }
+
+        let featured: [(String, String)] = [
+            ("7382629476", "热歌精选"),
+            ("8801476444", "深夜氛围"),
+            ("7217720898", "华语经典"),
+        ]
+        for (id, name) in featured where !result.contains(where: { $0.id == id }) {
+            result.append(QqPlaylist(id: id, name: name, count: 0))
+        }
+
+        self.playlists = result
+        if let first = result.first, queue.isEmpty {
+            await selectPlaylist(first)
+        }
+    }
+
+    func selectPlaylist(_ pl: QqPlaylist) async {
+        activePlaylistId = pl.id
+        activeSearchQuery = ""
+        listTitle = pl.name
+        isLoadingList = true
+        queue = []
+        currentIndex = -1
+        totalSongs = 0
+        hasMore = false
+
+        let page = await fetchPlaylistPage(disstid: pl.id, offset: 0, limit: 50)
+        queue = page.songs
+        totalSongs = page.total
+        hasMore = page.hasMore
+        isLoadingList = false
+    }
+
+    func search(_ rawQuery: String) async {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        activePlaylistId = ""
+        activeSearchQuery = q
+        activeSearchPage = 1
+        listTitle = "搜索 · \(q)"
+        isLoadingList = true
+        queue = []
+        currentIndex = -1
+        totalSongs = 0
+        hasMore = false
+
+        let page = await fetchSearchPage(query: q, page: 1)
+        queue = page.songs
+        totalSongs = page.total
+        hasMore = page.hasMore
+        isLoadingList = false
+    }
+
+    func loadMore() async {
+        guard hasMore && !isLoadingList else { return }
+        isLoadingList = true
+        if !activePlaylistId.isEmpty {
+            let page = await fetchPlaylistPage(disstid: activePlaylistId, offset: queue.count, limit: 50)
+            queue.append(contentsOf: page.songs)
+            totalSongs = page.total
+            hasMore = page.hasMore
+        } else if !activeSearchQuery.isEmpty {
+            activeSearchPage += 1
+            let page = await fetchSearchPage(query: activeSearchQuery, page: activeSearchPage)
+            queue.append(contentsOf: page.songs)
+            totalSongs = page.total
+            hasMore = page.hasMore
+        }
+        isLoadingList = false
+    }
+
+    // MARK: - Playback & LRC Sync
+    func playIndex(_ idx: Int) async {
+        guard !queue.isEmpty else { return }
+        currentIndex = ((idx % queue.count) + queue.count) % queue.count
+        let song = queue[currentIndex]
+        notice = ""
+        lrcLines = []
+        lastLrcIdx = -2
+
+        async let lrcRaw = fetchLyric(songmid: song.mid)
+        async let playURL = fetchPlayURL(songmid: song.mid)
+
+        let raw = await lrcRaw
+        self.lrcLines = Self.parseLrc(raw)
+
+        if let urlStr = await playURL, let url = URL(string: urlStr) {
+            usingFallbackClock = false
+            let item = AVPlayerItem(url: url)
+            player.replaceCurrentItem(with: item)
+            player.play()
+            isPlaying = true
+            startPlaybackClock()
+        } else {
+            player.pause()
+            usingFallbackClock = true
+            fallbackStartAt = CACurrentMediaTime()
+            isPlaying = false
+            notice = "需要登录 QQ 音乐 VIP 播放完整音源（歌词已同步）"
+            startPlaybackClock()
+        }
+    }
+
+    func togglePlayPause() {
+        if queue.isEmpty { return }
+        if currentIndex < 0 {
+            Task { await playIndex(0) }
+            return
+        }
+        guard !usingFallbackClock else { return }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            isPlaying = true
+        }
+    }
+
+    func playNext(fromEnded: Bool = false) {
+        guard !queue.isEmpty else { return }
+        if fromEnded && playMode == .single {
+            Task { await playIndex(currentIndex) }
+            return
+        }
+        if playMode == .shuffle && queue.count > 1 {
+            var next = currentIndex
+            while next == currentIndex { next = Int.random(in: 0..<queue.count) }
+            Task { await playIndex(next) }
+        } else {
+            Task { await playIndex(currentIndex + 1) }
+        }
+    }
+
+    func playPrev() {
+        guard !queue.isEmpty else { return }
+        if playMode == .shuffle && queue.count > 1 {
+            Task { await playIndex(Int.random(in: 0..<queue.count)) }
+        } else {
+            Task { await playIndex(currentIndex - 1) }
+        }
+    }
+
+    func seek(to ratio: Double) {
+        guard !usingFallbackClock, duration > 0 else { return }
+        let sec = max(0, min(duration, ratio * duration))
+        player.seek(to: CMTime(seconds: sec, preferredTimescale: 600))
+        currentTime = sec
+    }
+
+    private func startPlaybackClock() {
+        tickTimer?.invalidate()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncClockAndLyrics()
+            }
+        }
+    }
+
+    private func syncClockAndLyrics() {
+        let cur: Double
+        let dur: Double
+        if usingFallbackClock {
+            cur = CACurrentMediaTime() - fallbackStartAt
+            dur = (lrcLines.last?.time ?? 180) + 5
+        } else {
+            let ct = player.currentTime().seconds
+            cur = ct.isFinite ? max(0, ct) : 0
+            let dt = player.currentItem?.duration.seconds ?? 0
+            dur = dt.isFinite ? max(0, dt) : 0
+        }
+        self.currentTime = cur
+        self.duration = dur
+
+        guard !lrcLines.isEmpty else { return }
+        var idx = -1
+        for i in 0..<lrcLines.count {
+            if lrcLines[i].time <= cur + 0.15 { idx = i } else { break }
+        }
+        guard idx != lastLrcIdx else { return }
+        lastLrcIdx = idx
+
+        let text = idx >= 0 ? lrcLines[idx].text : ""
+        let prev = idx > 0 ? lrcLines[idx - 1].text : ""
+        let next = (idx >= 0 && idx + 1 < lrcLines.count) ? lrcLines[idx + 1].text : ""
+        let songLabel = currentSong.map { "\($0.name) - \($0.singer)" } ?? ""
+        DesktopWallpaperManager.shared.updateLyric(text: text, prev: prev, next: next, song: songLabel)
+    }
+
+    // MARK: - HTTP Helpers
+    private func fetchData(url: URL, method: String = "GET", body: Data? = nil, cookie: String? = nil) async -> Data? {
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.httpMethod = method
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+        if let c = cookie, !c.isEmpty {
+            req.setValue(c, forHTTPHeaderField: "Cookie")
+        }
+        req.httpBody = body
+        return try? await URLSession.shared.data(for: req).0
+    }
+
+    private func fetchPlaylistPage(disstid: String, offset: Int, limit: Int) async -> (songs: [QqSong], total: Int, hasMore: Bool) {
+        guard let url = URL(string: "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=\(disstid)&song_begin=\(offset)&song_num=\(limit)&format=json"),
+              let data = await fetchData(url: url, cookie: ConfigStore.shared.config.qqCookie),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cd = (json["cdlist"] as? [[String: Any]])?.first else {
+            return ([], 0, false)
+        }
+        let total = (cd["total_song_num"] as? Int) ?? 0
+        var songs: [QqSong] = []
+        if let list = cd["songlist"] as? [[String: Any]] {
+            for item in list {
+                let mid = (item["songmid"] as? String) ?? (item["mid"] as? String) ?? ""
+                let name = (item["songname"] as? String) ?? (item["name"] as? String) ?? ""
+                let singer = (item["singer"] as? [[String: Any]])?
+                    .compactMap { $0["name"] as? String }
+                    .joined(separator: " / ") ?? ""
+                if !mid.isEmpty && !name.isEmpty {
+                    songs.append(QqSong(mid: mid, name: name, singer: singer))
+                }
+            }
+        }
+        let loaded = offset + songs.count
+        return (songs, max(total, loaded), total > loaded && !songs.isEmpty)
+    }
+
+    private func fetchSearchPage(query: String, page: Int) async -> (songs: [QqSong], total: Int, hasMore: Bool) {
+        let cookie = ConfigStore.shared.config.qqCookie
+        let uin = Self.extractUin(cookie)
+        let payload: [String: Any] = [
+            "comm": ["ct": "19", "cv": "1859", "uin": uin],
+            "req": [
+                "method": "DoSearchForQQMusicDesktop",
+                "module": "music.search.SearchCgiService",
+                "param": ["grp": 1, "num_per_page": 30, "page_num": page, "query": query, "search_type": 0]
+            ]
+        ]
+        if let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+           let body = try? JSONSerialization.data(withJSONObject: payload),
+           let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let reqData = (json["req"] as? [String: Any])?["data"] as? [String: Any],
+           let list = ((reqData["body"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]],
+           !list.isEmpty {
+            let total = ((reqData["meta"] as? [String: Any])?["sum"] as? Int) ?? list.count
+            let songs: [QqSong] = list.compactMap { item in
+                guard let mid = item["mid"] as? String, let name = item["name"] as? String, !mid.isEmpty else { return nil }
+                let singer = (item["singer"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: " / ") ?? ""
+                return QqSong(mid: mid, name: name, singer: singer)
+            }
+            return (songs, total, page * 30 < total && !songs.isEmpty)
+        }
+
+        guard page == 1,
+              let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(enc)&format=json"),
+              let data = await fetchData(url: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = ((json["data"] as? [String: Any])?["song"] as? [String: Any])?["itemlist"] as? [[String: Any]] else {
+            return ([], 0, false)
+        }
+        let songs: [QqSong] = list.compactMap { item in
+            guard let mid = item["mid"] as? String, let name = item["name"] as? String else { return nil }
+            return QqSong(mid: mid, name: name, singer: (item["singer"] as? String) ?? "")
+        }
+        return (songs, songs.count, false)
+    }
+
+    private func fetchLyric(songmid: String) async -> String {
+        guard let url = URL(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=\(songmid)&format=json&nobase64=1"),
+              let data = await fetchData(url: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = json["lyric"] as? String else { return "" }
+        return raw
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    private func fetchPlayURL(songmid: String) async -> String? {
+        let cookie = ConfigStore.shared.config.qqCookie
+        let uin = Self.extractUin(cookie)
+        let payload: [String: Any] = [
+            "req_0": [
+                "module": "vkey.GetVkeyServer",
+                "method": "CgiGetVkey",
+                "param": ["guid": "10000", "songmid": [songmid], "songtype": [0], "uin": uin, "loginflag": 1, "platform": "20"]
+            ]
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let body = try? JSONSerialization.data(withJSONObject: payload),
+              let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = (json["req_0"] as? [String: Any])?["data"] as? [String: Any],
+              let purl = ((d["midurlinfo"] as? [[String: Any]])?.first)?["purl"] as? String,
+              !purl.isEmpty else { return nil }
+        let sip = (d["sip"] as? [String])?.first ?? "https://ws.stream.qqmusic.qq.com/"
+        return sip.replacingOccurrences(of: "http://", with: "https://") + purl
+    }
+
+    // MARK: - Static Utilities
+    static func hasAuthCookie(_ cookie: String) -> Bool {
+        let l = cookie.lowercased()
+        return l.contains("qm_keyst=") || l.contains("qqmusic_key=") || l.contains("p_skey=") || l.contains("wxuin=")
+    }
+
+    static func extractUin(_ cookie: String) -> String {
+        for part in cookie.split(separator: ";") {
+            let kv = part.trimmingCharacters(in: .whitespaces)
+            for prefix in ["uin=", "p_uin=", "wxuin="] where kv.hasPrefix(prefix) {
+                let digits = kv.dropFirst(prefix.count).filter { $0.isNumber }
+                let trimmed = digits.drop { $0 == "0" }
+                if !trimmed.isEmpty { return String(trimmed) }
+            }
+        }
+        return "0"
+    }
+
+    static func idString(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    static func parseLrc(_ raw: String) -> [LrcLine] {
+        guard let regex = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"#) else {
+            return []
+        }
+        var out: [LrcLine] = []
+        for line in raw.components(separatedBy: .newlines) {
+            let ns = line as NSString
+            let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { continue }
+            let clean = regex.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+                .trimmingCharacters(in: .whitespaces)
+            guard !clean.isEmpty else { continue }
+            for m in matches {
+                let min = Double(ns.substring(with: m.range(at: 1))) ?? 0
+                let sec = Double(ns.substring(with: m.range(at: 2))) ?? 0
+                var ms: Double = 0
+                if m.range(at: 3).location != NSNotFound {
+                    let frac = ns.substring(with: m.range(at: 3)).padding(toLength: 3, withPad: "0", startingAt: 0)
+                    ms = (Double(frac.prefix(3)) ?? 0) / 1000.0
+                }
+                out.append(LrcLine(time: min * 60 + sec + ms, text: clean))
+            }
+        }
+        return out.sorted { $0.time < $1.time }
+    }
+}
