@@ -19,6 +19,15 @@ struct ShaderUniforms {
     var pad: SIMD2<Float> = .zero
 }
 
+struct WaterSimUniforms {
+    var prevMouse: SIMD2<Float>
+    var currMouse: SIMD2<Float>
+    var aspect: Float
+    var speed: Float
+    var moving: Float
+    var damping: Float
+}
+
 private let metalShaderSource = """
 #include <metal_stdlib>
 using namespace metal;
@@ -42,6 +51,65 @@ struct Uniforms {
     int mode;
     float2 pad;
 };
+
+struct WaterSimUniforms {
+    float2 prevMouse;
+    float2 currMouse;
+    float aspect;
+    float speed;
+    float moving;
+    float damping;
+};
+
+// Real 2D Shallow-Water Wave Equation GPU Compute Kernel (320x180 ping-pong heightfield)
+kernel void water_sim_kernel(
+    texture2d<float, access::read> prevTex [[texture(0)]],
+    texture2d<float, access::read> currTex [[texture(1)]],
+    texture2d<float, access::write> nextTex [[texture(2)]],
+    constant WaterSimUniforms& w [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint width = nextTex.get_width();
+    uint height = nextTex.get_height();
+    if (gid.x >= width || gid.y >= height) return;
+
+    // Absorbing boundary at screen edges
+    if (gid.x == 0 || gid.y == 0 || gid.x == width - 1 || gid.y == height - 1) {
+        nextTex.write(float4(0.0), gid);
+        return;
+    }
+
+    // 8-neighbor isotropic Laplacian (smooth circular/V-wake wave propagation without grid artifacts)
+    float l  = currTex.read(uint2(gid.x - 1, gid.y)).r;
+    float r  = currTex.read(uint2(gid.x + 1, gid.y)).r;
+    float d  = currTex.read(uint2(gid.x, gid.y - 1)).r;
+    float u  = currTex.read(uint2(gid.x, gid.y + 1)).r;
+    float ul = currTex.read(uint2(gid.x - 1, gid.y + 1)).r;
+    float ur = currTex.read(uint2(gid.x + 1, gid.y + 1)).r;
+    float dl = currTex.read(uint2(gid.x - 1, gid.y - 1)).r;
+    float dr = currTex.read(uint2(gid.x + 1, gid.y - 1)).r;
+
+    float avg = (l + r + u + d) * 0.2 + (ul + ur + dl + dr) * 0.05;
+    float prev = prevTex.read(gid).r;
+    float next = (avg * 2.0 - prev) * w.damping;
+
+    // Inject razor-thin continuous blade disturbance along this frame's cursor path
+    if (w.moving > 0.5) {
+        float2 uv = (float2(gid) + 0.5) / float2(float(width), float(height));
+        float2 p = uv * float2(w.aspect, 1.0);
+        float2 a = w.prevMouse * float2(w.aspect, 1.0);
+        float2 b = w.currMouse * float2(w.aspect, 1.0);
+        float2 ba = b - a;
+        float h = clamp(dot(p - a, ba) / max(1e-6, dot(ba, ba)), 0.0, 1.0);
+        float dist = length(p - (a + ba * h));
+        // Sharp blade-tip profile (radius ~0.011 in normalized screen height)
+        float impulse = exp(-(dist * dist) / 0.00013) * min(0.65, 0.14 + w.speed * 0.42);
+        next -= impulse;
+    }
+
+    next = clamp(next, -1.2, 1.2);
+    nextTex.write(float4(next, 0.0, 0.0, 1.0), gid);
+}
 
 vertex VertexOut aura_vertex(uint vid [[vertex_id]]) {
     float2 pos[6] = {
@@ -83,64 +151,30 @@ static float fbm(float2 p) {
     return v;
 }
 
-static float3 renderNebula(float2 uv, constant Uniforms& u, constant float4* trail) {
+static float3 renderNebula(float2 uv, constant Uniforms& u, texture2d<float> waterTex) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 texel = float2(1.0 / 320.0, 1.0 / 180.0);
+
+    // Sample real 2D water-wave heightfield gradient for smooth optical refraction
+    float hL = waterTex.sample(s, uv - float2(texel.x, 0.0)).r;
+    float hR = waterTex.sample(s, uv + float2(texel.x, 0.0)).r;
+    float hD = waterTex.sample(s, uv - float2(0.0, texel.y)).r;
+    float hU = waterTex.sample(s, uv + float2(0.0, texel.y)).r;
+    float2 grad = float2(hR - hL, hU - hD);
+    float slope = length(grad);
+
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    // Refract the cosmic nebula cleanly through the moving water ripples
+    float2 wp = p + grad * 0.16;
     float t = u.time * 0.14;
-
-    // Pure fluid parting along the cursor ribbon: strictly perpendicular to each segment
-    // (no radial endpoint caps, no drawn neon lines — only natural nebula distortion & subtle water-surface glint)
-    float2 wakeDisp = float2(0.0);
-    float wakeSheen = 0.0;
-
-    for (int i = 0; i < 15; i++) {
-        float4 a = trail[i];
-        float4 b = trail[i + 1];
-        float segEnergy = min(a.z, b.z);
-        if (segEnergy < 0.008) continue;
-
-        float2 ap = (a.xy - 0.5) * float2(aspect, 1.0);
-        float2 bp = (b.xy - 0.5) * float2(aspect, 1.0);
-        float2 ba = bp - ap;
-        float segLen = length(ba);
-        if (segLen < 0.001) continue;
-
-        float2 dir = ba / segLen;
-        float2 perp = float2(-dir.y, dir.x);
-        float2 pa = p - ap;
-
-        // Project strictly along segment; fade smoothly at ends so no circular caps ever form
-        float proj = dot(pa, dir) / segLen;
-        if (proj < -0.15 || proj > 1.15) continue;
-        float endMask = smoothstep(-0.15, 0.15, proj) * smoothstep(1.15, 0.85, proj);
-
-        float signedPerp = dot(pa, perp);
-        float absPerp = abs(signedPerp);
-        float sideSign = signedPerp >= 0.0 ? 1.0 : -1.0;
-
-        float e = mix(a.z, b.z, clamp(proj, 0.0, 1.0)) * endMask;
-        float age = 1.0 - clamp(mix(a.z, b.z, clamp(proj, 0.0, 1.0)), 0.0, 1.0);
-
-        // Soft, organic fluid-parting profile that widens gently and dissolves
-        float wakeWidth = 0.022 + age * 0.052;
-        float uNorm = absPerp / wakeWidth;
-        float lateralWave = uNorm * exp(-uNorm * uNorm * 1.15);
-        float centerFalloff = exp(-uNorm * uNorm * 2.2);
-
-        wakeDisp += perp * sideSign * lateralWave * e * 0.085 - dir * centerFalloff * e * 0.028;
-        wakeSheen = max(wakeSheen, lateralWave * e);
-    }
-
-    // Modulate the fluid wake with subtle organic noise so it ripples like real liquid/nebula
-    float organic = 0.72 + 0.55 * noise2d(p * 12.0 + float2(t * 2.5, -t * 1.8));
-    float2 wp = p - wakeDisp * organic;
     float r = length(p);
 
     float2 q = float2(
         fbm(wp * 1.6 + float2(t, -t * 0.6)),
         fbm(wp * 1.6 + float2(-t * 0.7, t * 0.9) + 4.2)
     );
-    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow + wakeSheen * 0.25) + float2(t * 0.3));
+    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow) + float2(t * 0.3));
 
     float3 cDeep = float3(0.015, 0.025, 0.065);
     float3 cCyan = float3(0.08, 0.68, 0.86);
@@ -151,22 +185,25 @@ static float3 renderNebula(float2 uv, constant Uniforms& u, constant float4* tra
     col = mix(col, cCyan, smoothstep(0.35, 0.85, q.x) * 0.75);
     col = mix(col, cMagenta, smoothstep(0.45, 0.92, q.y) * (0.35 + u.mid * 0.45));
 
-    // Very subtle water-surface caustic sheen along the parted nebula edge (no harsh lines)
-    col += mix(cCyan, float3(0.85, 0.96, 1.0), 0.35) * wakeSheen * (0.12 + f * 0.22) * organic;
+    // Real water-surface directional specular glint on the wave slopes (subtle & liquid)
+    float3 normal = normalize(float3(grad * 5.2, 1.0));
+    float3 lightDir = normalize(float3(0.38, 0.55, 0.74));
+    float spec = pow(max(0.0, dot(normal, lightDir)), 18.0) * smoothstep(0.01, 0.12, slope);
+    float fresnel = smoothstep(0.015, 0.28, slope) * 0.18;
+    col += mix(cCyan, float3(0.88, 0.96, 1.0), 0.55) * (spec * 0.65 + fresnel * (0.4 + f * 0.6));
 
     float core = exp(-r * (2.6 - u.bass * 0.8 * u.glow));
     col += (cCyan * 0.45 + cViolet * 0.55) * core * (0.28 + (u.bass * 0.65 + u.beat * 0.55) * u.glow);
 
-    // Stars gently part along the wake
-    float2 starUv = uv - wakeDisp * float2(1.0 / aspect, 1.0) * 0.14;
+    // Stars refract softly through the passing ripples
+    float2 starUv = uv + grad * 0.014;
     float2 starGrid = floor(starUv * float2(220.0, 140.0));
     float starRnd = hash21(starGrid);
     if (starRnd > 0.991) {
         float2 cellUv = fract(starUv * float2(220.0, 140.0)) - 0.5;
         float d = length(cellUv);
         float twinkle = 0.55 + 0.45 * sin(u.time * (2.0 + starRnd * 5.0) + starRnd * 40.0);
-        float nearBoost = 1.0 + wakeSheen * 0.75;
-        col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * nearBoost;
+        col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * (1.0 + slope * 1.4);
     }
 
     col *= 1.0 - smoothstep(0.55, 1.35, r) * 0.45;
@@ -350,12 +387,12 @@ static float3 renderTunnel(float2 uv, constant Uniforms& u) {
 
 fragment float4 aura_fragment(VertexOut in [[stage_in]],
                               constant Uniforms& u [[buffer(0)]],
-                              constant float4* trail [[buffer(1)]]) {
+                              texture2d<float> waterTex [[texture(0)]]) {
     if (u.mode < 0) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
     float3 color;
-    if (u.mode == 0) color = renderNebula(in.uv, u, trail);
+    if (u.mode == 0) color = renderNebula(in.uv, u, waterTex);
     else if (u.mode == 1) color = renderLiquid(in.uv, u);
     else if (u.mode == 2) color = renderHorizon(in.uv, u);
     else if (u.mode == 3) color = renderBlackhole(in.uv, u);
@@ -370,16 +407,20 @@ fragment float4 aura_fragment(VertexOut in [[stage_in]],
 final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
+    private var waterSimPipeline: MTLComputePipelineState?
+    private var waterTextures: [MTLTexture] = []
+    private var waterIdx = 0
+    private let waterW = 320
+    private let waterH = 180
+
     private let startTime = CACurrentMediaTime()
     private var lastDrawAt = CACurrentMediaTime()
 
     private var smoothMouse = SIMD2<Float>(0.5, 0.5)
     private var mouseVel = SIMD2<Float>(0, 0)
     private var mouseEnergy: Float = 0
-    // 16-point ribbon trail for hydrodynamic water-slice wake (xy = uv, z = energy, w = speed)
-    private var mouseTrail = [SIMD4<Float>](repeating: SIMD4<Float>(0.5, 0.5, 0, 0), count: 16)
-    private var lastTrailPos = SIMD2<Float>(0.5, 0.5)
-    private var hasTrailSeed = false
+    private var lastRawMouse = SIMD2<Float>(0.5, 0.5)
+    private var hasMouseSeed = false
 
     var currentSnapshot = AudioSnapshot()
 
@@ -415,6 +456,34 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
             desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+
+            if let waterFn = library.makeFunction(name: "water_sim_kernel") {
+                self.waterSimPipeline = try device.makeComputePipelineState(function: waterFn)
+            }
+
+            let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r16Float,
+                width: waterW,
+                height: waterH,
+                mipmapped: false
+            )
+            texDesc.usage = [.shaderRead, .shaderWrite]
+            texDesc.storageMode = .shared
+            let zeroBytes = [UInt16](repeating: 0, count: waterW * waterH)
+            waterTextures = (0..<3).compactMap { _ in
+                guard let tex = device.makeTexture(descriptor: texDesc) else { return nil }
+                zeroBytes.withUnsafeBytes { ptr in
+                    if let base = ptr.baseAddress {
+                        tex.replace(
+                            region: MTLRegionMake2D(0, 0, waterW, waterH),
+                            mipmapLevel: 0,
+                            withBytes: base,
+                            bytesPerRow: waterW * MemoryLayout<UInt16>.stride
+                        )
+                    }
+                }
+                return tex
+            }
         } catch {
             NSLog("AuraEQ Metal pipeline error: \(error)")
         }
@@ -429,17 +498,16 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
               let pipeline = pipelineState,
               let rpd = currentRenderPassDescriptor,
               let drawable = currentDrawable,
-              let cmdBuf = queue.makeCommandBuffer(),
-              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
+              let cmdBuf = queue.makeCommandBuffer() else { return }
 
         let now = CACurrentMediaTime()
         let dt = Float(min(0.05, max(0.001, now - lastDrawAt)))
         lastDrawAt = now
 
-        // Decay all trail ribbon points smoothly like water ripples healing
-        for i in 0..<mouseTrail.count {
-            mouseTrail[i].z = max(0, mouseTrail[i].z - dt * 1.15)
-        }
+        var rawPrev = lastRawMouse
+        var rawCurr = lastRawMouse
+        var cursorSpeed: Float = 0
+        var cursorMoving: Float = 0
 
         // Track global cursor relative to this display's window frame (zero permissions needed)
         if let winFrame = window?.frame, winFrame.width > 1, winFrame.height > 1 {
@@ -466,28 +534,61 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                     mouseEnergy = max(0, mouseEnergy - dt * 0.95)
                 }
 
-                // Append to ribbon trail when cursor slices across screen
-                if !hasTrailSeed {
-                    lastTrailPos = target
-                    hasTrailSeed = true
+                if !hasMouseSeed {
+                    lastRawMouse = target
+                    rawPrev = target
+                    rawCurr = target
+                    hasMouseSeed = true
                 } else {
-                    let stepDist = hypot(target.x - lastTrailPos.x, target.y - lastTrailPos.y)
-                    if stepDist > 0.004 {
-                        // Shift ribbon back and insert fresh blade-tip point
-                        for i in stride(from: mouseTrail.count - 1, through: 1, by: -1) {
-                            mouseTrail[i] = mouseTrail[i - 1]
-                        }
-                        let energy = min(1.0, 0.35 + speed * 0.85)
-                        mouseTrail[0] = SIMD4<Float>(target.x, target.y, energy, speed)
-                        lastTrailPos = target
+                    rawPrev = lastRawMouse
+                    rawCurr = target
+                    let moveDist = hypot(rawCurr.x - rawPrev.x, rawCurr.y - rawPrev.y)
+                    if moveDist > 0.0008 {
+                        cursorMoving = 1.0
+                        cursorSpeed = min(2.0, moveDist / max(0.008, dt))
+                        lastRawMouse = target
                     }
                 }
             } else {
-                hasTrailSeed = false
+                hasMouseSeed = false
                 mouseVel *= max(0, 1.0 - dt * 5.0)
                 mouseEnergy = max(0, mouseEnergy - dt * 1.4)
             }
         }
+
+        // Step 1: Run 2D Shallow-Water Wave Equation compute kernel when Nebula is active
+        if cfg.wallpaperPreset.shaderIndex == 0,
+           let simPipe = waterSimPipeline,
+           waterTextures.count == 3,
+           let compEnc = cmdBuf.makeComputeCommandEncoder() {
+            let prevTex = waterTextures[waterIdx]
+            let currTex = waterTextures[(waterIdx + 1) % 3]
+            let nextTex = waterTextures[(waterIdx + 2) % 3]
+
+            var simU = WaterSimUniforms(
+                prevMouse: rawPrev,
+                currMouse: rawCurr,
+                aspect: Float(drawableSize.width / max(1.0, drawableSize.height)),
+                speed: cursorSpeed,
+                moving: cursorMoving,
+                damping: 0.966
+            )
+
+            compEnc.setComputePipelineState(simPipe)
+            compEnc.setTexture(prevTex, index: 0)
+            compEnc.setTexture(currTex, index: 1)
+            compEnc.setTexture(nextTex, index: 2)
+            compEnc.setBytes(&simU, length: MemoryLayout<WaterSimUniforms>.stride, index: 0)
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(width: (waterW + 15) / 16, height: (waterH + 15) / 16, depth: 1)
+            compEnc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+            compEnc.endEncoding()
+
+            waterIdx = (waterIdx + 1) % 3
+        }
+
+        // Step 2: Render full-resolution 5K Metal wallpaper
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
         var uniforms = ShaderUniforms(
             resolution: SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)),
@@ -505,10 +606,8 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
-        mouseTrail.withUnsafeBytes { ptr in
-            if let base = ptr.baseAddress {
-                encoder.setFragmentBytes(base, length: MemoryLayout<SIMD4<Float>>.stride * mouseTrail.count, index: 1)
-            }
+        if waterTextures.count == 3 {
+            encoder.setFragmentTexture(waterTextures[(waterIdx + 1) % 3], index: 0)
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         encoder.endEncoding()
