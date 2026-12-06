@@ -1,45 +1,8 @@
 import SwiftUI
 
-/// Unified rounded popover bubble with a seamless top pointer arrow aimed directly at the menu bar icon.
-private struct PopoverBubbleShape: Shape {
-    var arrowX: CGFloat
-    var arrowWidth: CGFloat = 18
-    var arrowHeight: CGFloat = 9
-    var cornerRadius: CGFloat = 14
-
-    func path(in rect: CGRect) -> Path {
-        let topY = rect.minY + arrowHeight
-        let r = cornerRadius
-        let halfW = arrowWidth * 0.5
-        let ax = max(rect.minX + r + halfW + 4, min(rect.maxX - r - halfW - 4, arrowX))
-
-        var p = Path()
-        p.move(to: CGPoint(x: rect.minX + r, y: topY))
-        p.addLine(to: CGPoint(x: ax - halfW, y: topY))
-        // Symmetrical macOS-style pointer tip
-        p.addLine(to: CGPoint(x: ax - 1.2, y: rect.minY + 1.2))
-        p.addQuadCurve(
-            to: CGPoint(x: ax + 1.2, y: rect.minY + 1.2),
-            control: CGPoint(x: ax, y: rect.minY)
-        )
-        p.addLine(to: CGPoint(x: ax + halfW, y: topY))
-        p.addLine(to: CGPoint(x: rect.maxX - r, y: topY))
-        p.addArc(center: CGPoint(x: rect.maxX - r, y: topY + r), radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-        p.addArc(center: CGPoint(x: rect.maxX - r, y: rect.maxY - r), radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
-        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
-        p.addArc(center: CGPoint(x: rect.minX + r, y: rect.maxY - r), radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
-        p.addLine(to: CGPoint(x: rect.minX, y: topY + r))
-        p.addArc(center: CGPoint(x: rect.minX + r, y: topY + r), radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
-        p.closeSubpath()
-        return p
-    }
-}
-
 struct MenuBarPopoverView: View {
     @ObservedObject var store = ConfigStore.shared
     @ObservedObject var audio = AudioTapEngine.shared
-    @ObservedObject var anchor: PopoverAnchorState
 
     @State private var selectedTab: Int = 0
 
@@ -100,18 +63,9 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 14)
-        .padding(.top, 23) // 9pt arrow notch + 14pt inner top padding
-        .frame(width: 368, height: 600)
-        .background(
-            PopoverBubbleShape(arrowX: anchor.arrowX)
-                .fill(Color(red: 0.094, green: 0.098, blue: 0.118).opacity(0.95))
-        )
-        .overlay(
-            PopoverBubbleShape(arrowX: anchor.arrowX)
-                .stroke(Color.white.opacity(0.15), lineWidth: 0.75)
-        )
+        .padding(14)
+        .frame(width: 368, height: 590)
+        .background(Color(red: 0.094, green: 0.098, blue: 0.118).opacity(0.92))
         .preferredColorScheme(.dark)
     }
 
