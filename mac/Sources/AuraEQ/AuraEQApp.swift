@@ -5,6 +5,7 @@ import SwiftUI
 final class AuraEQApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var globalClickMonitor: Any?
 
     static func main() {
         let app = NSApplication.shared
@@ -155,18 +156,20 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
             btn.image = img
             btn.action = #selector(togglePopover(_:))
             btn.target = self
+            btn.sendAction(on: [.leftMouseDown])
         }
         self.statusItem = item
 
         let pop = NSPopover()
-        // Native macOS transient popover: auto-dismisses on outside click and NEVER switches Spaces!
-        pop.behavior = .transient
+        // Use applicationDefined + explicit outside-click monitor so macOS transient
+        // dismissal never desyncs isShown or swallows the next status-bar click!
+        pop.behavior = .applicationDefined
         pop.animates = true
         pop.appearance = NSAppearance(named: .darkAqua)
         pop.contentSize = NSSize(width: 368, height: 590)
         pop.contentViewController = NSHostingController(
             rootView: MenuBarPopoverView(
-                onClose: { [weak self] in self?.popover?.performClose(nil) },
+                onClose: { [weak self] in self?.closePopover() },
                 onQuit: {
                     MainActor.assumeIsolated {
                         QQMusicService.shared.savePlaybackState()
@@ -180,11 +183,44 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
-        guard let pop = popover, let btn = statusItem?.button else { return }
+        guard let pop = popover else { return }
         if pop.isShown {
-            pop.performClose(sender)
+            closePopover()
         } else {
-            pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            openPopover()
+        }
+    }
+
+    private func openPopover() {
+        guard let pop = popover, let btn = statusItem?.button else { return }
+        pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        pop.contentViewController?.view.window?.makeKey()
+
+        removeClickMonitor()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self = self, let pop = self.popover, pop.isShown else { return }
+            let loc = NSEvent.mouseLocation
+            // Ignore clicks on the status bar icon itself (handled by togglePopover)
+            if let btnWin = self.statusItem?.button?.window, btnWin.frame.contains(loc) {
+                return
+            }
+            // Ignore clicks inside the popover window itself
+            if let popWin = pop.contentViewController?.view.window, popWin.frame.contains(loc) {
+                return
+            }
+            self.closePopover()
+        }
+    }
+
+    private func closePopover() {
+        removeClickMonitor()
+        popover?.performClose(nil)
+    }
+
+    private func removeClickMonitor() {
+        if let mon = globalClickMonitor {
+            NSEvent.removeMonitor(mon)
+            globalClickMonitor = nil
         }
     }
 }

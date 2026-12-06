@@ -59,7 +59,7 @@ enum ColorTheme: String, Codable, CaseIterable, Identifiable {
 }
 
 enum LyricStyle: String, Codable, CaseIterable, Identifiable {
-    case particle, wavetext, meteor, kinetic, cinema, neon, vertical, brush
+    case particle, wavetext, meteor, kinetic, cinema, neon, vertical
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -70,8 +70,11 @@ enum LyricStyle: String, Codable, CaseIterable, Identifiable {
         case .cinema: return "流光景深"
         case .neon: return "色散故障"
         case .vertical: return "竖排大字"
-        case .brush: return "墨韵书法"
         }
+    }
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = LyricStyle(rawValue: raw) ?? .particle
     }
 }
 

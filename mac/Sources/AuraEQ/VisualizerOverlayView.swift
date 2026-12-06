@@ -1,6 +1,5 @@
 import AppKit
 import CoreGraphics
-import CoreText
 
 private struct Spark {
     var x: CGFloat
@@ -854,117 +853,6 @@ final class VisualizerOverlayView: NSView {
         }
     }
 
-    private static var brushFontRegistered = false
-
-    private static func registerBundledBrushFontIfNeeded() {
-        guard !brushFontRegistered else { return }
-        brushFontRegistered = true
-        if let url = Bundle.main.url(forResource: "MaShanZheng-Regular", withExtension: "ttf") {
-            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-        }
-    }
-
-    private func brushFont(size: CGFloat) -> NSFont {
-        Self.registerBundledBrushFontIfNeeded()
-        for name in ["MaShanZheng-Regular", "XingkaiSC-Bold", "KaitiSC-Bold", "SongtiSC-Black"] {
-            if let f = NSFont(name: name, size: size) {
-                return f
-            }
-        }
-        return NSFont.systemFont(ofSize: size, weight: .black)
-    }
-
-    private func drawGradientBrushText(
-        _ ctx: CGContext,
-        text: String,
-        center: CGPoint,
-        maxWidth: CGFloat,
-        baseFontSize: CGFloat,
-        pal: PaletteColors,
-        reveal: CGFloat
-    ) {
-        guard !text.isEmpty else { return }
-        var fontSize = baseFontSize
-        var font = brushFont(size: fontSize)
-        var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
-        var sz = (text as NSString).size(withAttributes: attrs)
-        while sz.width > maxWidth && fontSize > 28 {
-            fontSize -= 3
-            font = brushFont(size: fontSize)
-            attrs[.font] = font
-            sz = (text as NSString).size(withAttributes: attrs)
-        }
-
-        let pad: CGFloat = 24
-        let imgW = max(2, Int(ceil((sz.width + pad * 2) * 2)))
-        let imgH = max(2, Int(ceil((sz.height + pad * 2) * 2)))
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let off = CGContext(
-            data: nil,
-            width: imgW,
-            height: imgH,
-            bitsPerComponent: 8,
-            bytesPerRow: imgW * 4,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return }
-
-        // Render white brush glyph mask at 2x Retina scale
-        off.scaleBy(x: 2, y: 2)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: off, flipped: false)
-        (text as NSString).draw(at: NSPoint(x: pad, y: pad), withAttributes: attrs)
-        NSGraphicsContext.restoreGraphicsState()
-
-        guard let maskImg = off.makeImage() else { return }
-
-        let drawW = sz.width + pad * 2
-        let drawH = sz.height + pad * 2
-        let rect = CGRect(x: center.x - drawW * 0.5, y: center.y - drawH * 0.5, width: drawW, height: drawH)
-
-        ctx.saveGState()
-        // Subtle organic tilt & left-to-right brush sweep reveal
-        ctx.translateBy(x: center.x, y: center.y)
-        ctx.rotate(by: -0.025)
-        ctx.translateBy(x: -center.x, y: -center.y)
-
-        let clipRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width * max(0.02, min(1.0, reveal)), height: rect.height)
-        ctx.clip(to: clipRect)
-
-        // Flip vertical axis locally so CGImage & clip(to:mask:) render right-side up in isFlipped NSView
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: rect.minY + rect.maxY)
-        ctx.scaleBy(x: 1, y: -1)
-
-        // Soft atmospheric outer glow behind the brush strokes
-        ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 22, color: pal.c1.withAlphaComponent(0.65).cgColor)
-        ctx.setAlpha(0.45)
-        ctx.draw(maskImg, in: rect)
-        ctx.restoreGState()
-
-        // Crisp palette-gradient brush fill
-        ctx.clip(to: rect, mask: maskImg)
-
-        let topColor = lerpColor(pal.c1, .white, 0.25)
-        let midColor = pal.c1
-        let botColor = lerpColor(pal.c1, pal.c2, 0.55)
-        if let grad = CGGradient(
-            colorsSpace: cs,
-            colors: [topColor.cgColor, midColor.cgColor, botColor.cgColor] as CFArray,
-            locations: [0.0, 0.55, 1.0]
-        ) {
-            ctx.drawLinearGradient(
-                grad,
-                start: CGPoint(x: rect.minX, y: rect.maxY),
-                end: CGPoint(x: rect.maxX, y: rect.minY),
-                options: []
-            )
-        }
-        ctx.restoreGState()
-        ctx.restoreGState()
-    }
-
     private func drawCenteredText(_ text: String, at center: CGPoint, font: NSFont, color: NSColor, shadowColor: NSColor? = nil, blur: CGFloat = 12) {
         guard !text.isEmpty else { return }
         let shadow = NSShadow()
@@ -1047,41 +935,6 @@ final class VisualizerOverlayView: NSView {
             for ch in chars.prefix(18) {
                 drawCenteredText(String(ch), at: CGPoint(x: x, y: y), font: font, color: .white, shadowColor: pal.c1, blur: 16)
                 y += fontSize * 1.18
-            }
-
-        case .brush:
-            let brushY = (cfg.style == .radial || cfg.style == .orbit) ? h * 0.80 : h * 0.24
-            let enterT = min(1.0, lyricAge / 0.42)
-            let easedReveal = 1.0 - pow(1.0 - enterT, 3)
-            let baseSize = min(88.0, max(46.0, w * 0.056)) * (1 + beat * 0.035)
-            drawGradientBrushText(
-                ctx,
-                text: lyricText,
-                center: CGPoint(x: w * 0.5, y: brushY),
-                maxWidth: w * 0.82,
-                baseFontSize: baseSize,
-                pal: pal,
-                reveal: easedReveal
-            )
-            // Sleek wide-tracked subtitle (song/singer or next line) right below the brush calligraphy
-            let subText = !lyricSong.isEmpty ? lyricSong : lyricNext
-            if !subText.isEmpty {
-                let subFont = NSFont.systemFont(ofSize: min(22.0, max(14.0, w * 0.015)), weight: .regular)
-                let subShadow = NSShadow()
-                subShadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
-                subShadow.shadowBlurRadius = 10
-                subShadow.shadowOffset = NSSize(width: 0, height: -1)
-                let subAttrs: [NSAttributedString.Key: Any] = [
-                    .font: subFont,
-                    .foregroundColor: lerpColor(.white, pal.c2, 0.32).withAlphaComponent(0.78),
-                    .kern: 3.5,
-                    .shadow: subShadow,
-                ]
-                let subSz = (subText as NSString).size(withAttributes: subAttrs)
-                (subText as NSString).draw(
-                    at: NSPoint(x: w * 0.5 - subSz.width * 0.5, y: brushY + baseSize * 0.56),
-                    withAttributes: subAttrs
-                )
             }
 
         case .kinetic, .cinema:
