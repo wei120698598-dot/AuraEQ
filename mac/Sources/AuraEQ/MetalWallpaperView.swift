@@ -293,8 +293,8 @@ static float3 renderLiquid(float2 uv, constant Uniforms& u) {
         float amp = (0.14 + 0.04 * fi) * (1.0 + (u.bass * 0.55 + u.beat * 0.35) * u.glow);
         float yOff = -0.18 + fi * 0.095;
 
-        // Cursor smoothly parts and ripples the silk ribbons
-        float mPush = exp(-md * md * 9.0) * (p.y - mp.y) * (0.45 + u.mouseEnergy * 0.9);
+        // Cursor smoothly parts and ripples the silk ribbons (returns to rest when idle)
+        float mPush = exp(-md * md * 9.0) * (p.y - mp.y) * (u.mouseEnergy * 1.15);
         float wave = sin(p.x * freq + t * speed + fi * 1.3) * amp
                    + cos(p.x * freq * 1.7 - t * speed * 0.8) * amp * 0.45
                    + mPush;
@@ -308,7 +308,7 @@ static float3 renderLiquid(float2 uv, constant Uniforms& u) {
 
     float bloom = exp(-length(p * float2(0.8, 1.4)) * 1.9);
     col += float3(0.18, 0.45, 0.85) * bloom * (0.14 + u.bass * 0.25 * u.glow);
-    col += float3(0.28, 0.78, 0.98) * exp(-md * 5.2) * (0.08 + u.mouseEnergy * 0.28);
+    col += float3(0.28, 0.78, 0.98) * exp(-md * 5.2) * (u.mouseEnergy * 0.32);
     return col;
 }
 
@@ -363,8 +363,8 @@ static float3 renderBlackhole(float2 uv, constant Uniforms& u) {
     float2 p = (uv - 0.5) * float2(aspect, 1.0);
     float2 mp = (u.mouse - 0.5) * float2(aspect, 1.0);
     float md = length(p - mp);
-    // Subtle gravitational lensing shift toward cursor
-    float2 lp = p - (p - mp) * exp(-md * md * 9.0) * (0.06 + u.mouseEnergy * 0.12);
+    // Subtle gravitational lensing shift toward cursor (returns to rest when idle)
+    float2 lp = p - (p - mp) * exp(-md * md * 9.0) * (u.mouseEnergy * 0.16);
     float r = length(lp);
     float ang = atan2(lp.y, lp.x);
     float t = u.time * 0.45;
@@ -384,7 +384,7 @@ static float3 renderBlackhole(float2 uv, constant Uniforms& u) {
     col += mix(ember, gold, plasma) * halo * (0.95 + (u.bass * 0.8 + u.beat * 0.7) * u.glow);
     col += mix(gold, float3(1.0, 0.92, 0.78), 0.4) * outerDisk * (0.65 + u.mid * 0.5);
     col += blueRim * exp(-abs(r - ringRadius * 0.92) * 32.0) * (0.55 + u.beat * 0.8 * u.glow);
-    col += mix(gold, blueRim, 0.5) * exp(-md * 5.5) * (0.08 + u.mouseEnergy * 0.32);
+    col += mix(gold, blueRim, 0.5) * exp(-md * 5.5) * (u.mouseEnergy * 0.32);
 
     float shadow = smoothstep(ringRadius * 0.72, ringRadius * 0.88, r);
     col *= shadow;
@@ -405,7 +405,7 @@ static float3 renderPrism(float2 uv, constant Uniforms& u) {
     float md = length(p - mp);
     float t = u.time * 0.28;
 
-    float2 wp = p + (p - mp) * exp(-md * md * 7.0) * (0.12 + u.mouseEnergy * 0.24);
+    float2 wp = p + (p - mp) * exp(-md * md * 7.0) * (u.mouseEnergy * 0.30);
     float2 z = wp * 2.4;
     float v = 0.0;
     for (int i = 0; i < 4; i++) {
@@ -418,7 +418,7 @@ static float3 renderPrism(float2 uv, constant Uniforms& u) {
     v *= 0.28;
 
     float3 base = float3(0.015, 0.018, 0.036);
-    float3 prismCol = 0.5 + 0.5 * cos(float3(0.0, 2.0, 4.0) + v * 3.2 + t * 0.6 + wp.x * 1.4 + u.treble * 1.2 + exp(-md * 4.0) * 1.5);
+    float3 prismCol = 0.5 + 0.5 * cos(float3(0.0, 2.0, 4.0) + v * 3.2 + t * 0.6 + wp.x * 1.4 + u.treble * 1.2 + exp(-md * 4.0) * u.mouseEnergy * 1.5);
     float3 col = base + prismCol * pow(v, 1.45) * (0.85 + (u.mid * 0.55 + u.beat * 0.55) * u.glow + exp(-md * 4.5) * u.mouseEnergy * 0.55);
     col *= 1.0 - smoothstep(0.55, 1.35, length(p)) * 0.42;
     return col;
@@ -496,6 +496,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var mouseEnergy: Float = 0
     private var lastRawMouse = SIMD2<Float>(0.5, 0.5)
     private var hasMouseSeed = false
+    private var lastMouseMoveAt: CFTimeInterval = 0
 
     var currentSnapshot = AudioSnapshot()
 
@@ -612,6 +613,8 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
         var cursorMoving: Float = 0
 
         // Track global cursor relative to this display's window frame (zero permissions needed)
+        // Automatically eases back to resting center (0.5, 0.5) when cursor is idle!
+        var isIdle = true
         if let winFrame = window?.frame, winFrame.width > 1, winFrame.height > 1 {
             let loc = NSEvent.mouseLocation
             if winFrame.contains(loc) {
@@ -619,23 +622,6 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                     Float((loc.x - winFrame.minX) / winFrame.width),
                     Float((loc.y - winFrame.minY) / winFrame.height)
                 )
-                let prev = smoothMouse
-                let lerpRate = min(1.0, dt * 13.0)
-                smoothMouse += (target - smoothMouse) * lerpRate
-                let instantVel = (smoothMouse - prev) / max(0.008, dt)
-                let clampedVel = SIMD2<Float>(
-                    max(-1.6, min(1.6, instantVel.x)),
-                    max(-1.6, min(1.6, instantVel.y))
-                )
-                mouseVel += (clampedVel - mouseVel) * min(1.0, dt * 9.0)
-                let speed = hypot(clampedVel.x, clampedVel.y)
-                let targetEnergy = min(1.0, speed * 1.15)
-                if targetEnergy > mouseEnergy {
-                    mouseEnergy += (targetEnergy - mouseEnergy) * min(1.0, dt * 10.0)
-                } else {
-                    mouseEnergy = max(0, mouseEnergy - dt * 0.95)
-                }
-
                 if !hasMouseSeed {
                     lastRawMouse = target
                     rawPrev = target
@@ -649,13 +635,40 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                         cursorMoving = 1.0
                         cursorSpeed = min(2.0, moveDist / max(0.008, dt))
                         lastRawMouse = target
+                        lastMouseMoveAt = now
+                    }
+                }
+
+                if now - lastMouseMoveAt < 1.0 {
+                    isIdle = false
+                    let prev = smoothMouse
+                    let lerpRate = min(1.0, dt * 13.0)
+                    smoothMouse += (target - smoothMouse) * lerpRate
+                    let instantVel = (smoothMouse - prev) / max(0.008, dt)
+                    let clampedVel = SIMD2<Float>(
+                        max(-1.6, min(1.6, instantVel.x)),
+                        max(-1.6, min(1.6, instantVel.y))
+                    )
+                    mouseVel += (clampedVel - mouseVel) * min(1.0, dt * 9.0)
+                    let speed = hypot(clampedVel.x, clampedVel.y)
+                    let targetEnergy = min(1.0, speed * 1.15)
+                    if targetEnergy > mouseEnergy {
+                        mouseEnergy += (targetEnergy - mouseEnergy) * min(1.0, dt * 10.0)
+                    } else {
+                        mouseEnergy = max(0, mouseEnergy - dt * 0.95)
                     }
                 }
             } else {
                 hasMouseSeed = false
-                mouseVel *= max(0, 1.0 - dt * 5.0)
-                mouseEnergy = max(0, mouseEnergy - dt * 1.4)
             }
+        }
+
+        if isIdle {
+            // Smoothly return camera / parallax / cursor effects back to centered resting state
+            let center = SIMD2<Float>(0.5, 0.5)
+            smoothMouse += (center - smoothMouse) * min(1.0, dt * 2.2)
+            mouseVel *= max(0, 1.0 - dt * 5.0)
+            mouseEnergy = max(0, mouseEnergy - dt * 1.2)
         }
 
         // Step 1: Run 2D Smoke Velocity & Density Advection compute kernel when Nebula is active
