@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Metal
 import MetalKit
@@ -5,14 +6,17 @@ import simd
 
 struct ShaderUniforms {
     var resolution: SIMD2<Float>
+    var mouse: SIMD2<Float>
+    var mouseVel: SIMD2<Float>
     var time: Float
+    var mouseEnergy: Float
     var bass: Float
     var mid: Float
     var treble: Float
     var beat: Float
     var glow: Float
     var mode: Int32
-    var pad: Int32 = 0
+    var pad: SIMD2<Float> = .zero
 }
 
 private let metalShaderSource = """
@@ -26,14 +30,17 @@ struct VertexOut {
 
 struct Uniforms {
     float2 resolution;
+    float2 mouse;
+    float2 mouseVel;
     float time;
+    float mouseEnergy;
     float bass;
     float mid;
     float treble;
     float beat;
     float glow;
     int mode;
-    int pad;
+    float2 pad;
 };
 
 vertex VertexOut aura_vertex(uint vid [[vertex_id]]) {
@@ -77,15 +84,28 @@ static float fbm(float2 p) {
 }
 
 static float3 renderNebula(float2 uv, constant Uniforms& u) {
-    float2 p = (uv - 0.5) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float2 mp = (u.mouse - 0.5) * float2(aspect, 1.0);
+    float2 dmp = p - mp;
+    float md = length(dmp);
+
+    // Interactive fluid swirl + wake displacement along cursor velocity
+    float mInfluence = exp(-md * md * 7.5);
+    float2 vel = u.mouseVel * float2(aspect, 1.0);
+    float angle = (0.38 + u.mouseEnergy * 1.15) * mInfluence;
+    float ca = cos(angle), sa = sin(angle);
+    float2 swirled = float2(ca * dmp.x - sa * dmp.y, sa * dmp.x + ca * dmp.y);
+    float2 wp = mp + mix(dmp, swirled, 0.55) - vel * mInfluence * 0.55;
+
     float t = u.time * 0.14;
     float r = length(p);
 
     float2 q = float2(
-        fbm(p * 1.6 + float2(t, -t * 0.6)),
-        fbm(p * 1.6 + float2(-t * 0.7, t * 0.9) + 4.2)
+        fbm(wp * 1.6 + float2(t, -t * 0.6)),
+        fbm(wp * 1.6 + float2(-t * 0.7, t * 0.9) + 4.2)
     );
-    float f = fbm(p * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow) + float2(t * 0.3));
+    float f = fbm(wp * 2.1 + q * (1.8 + u.bass * 0.65 * u.glow + u.mouseEnergy * 0.45 * mInfluence) + float2(t * 0.3));
 
     float3 cDeep = float3(0.015, 0.025, 0.065);
     float3 cCyan = float3(0.08, 0.68, 0.86);
@@ -96,16 +116,24 @@ static float3 renderNebula(float2 uv, constant Uniforms& u) {
     col = mix(col, cCyan, smoothstep(0.35, 0.85, q.x) * 0.75);
     col = mix(col, cMagenta, smoothstep(0.45, 0.92, q.y) * (0.35 + u.mid * 0.45));
 
+    // Soft plasma luminescence & stardust ripple under the cursor
+    float cursorHalo = exp(-md * 4.8) * (0.14 + u.mouseEnergy * 0.52);
+    float cursorRipple = exp(-abs(md - (0.06 + u.mouseEnergy * 0.14)) * 22.0) * u.mouseEnergy * 0.35;
+    col += mix(cCyan, cMagenta, q.y) * (cursorHalo * (0.65 + f * 0.9) + cursorRipple);
+
     float core = exp(-r * (2.6 - u.bass * 0.8 * u.glow));
     col += (cCyan * 0.45 + cViolet * 0.55) * core * (0.28 + (u.bass * 0.65 + u.beat * 0.55) * u.glow);
 
-    float2 starGrid = floor(uv * float2(220.0, 140.0));
+    // Interactive starfield: stars gently bend and brighten as cursor glides past
+    float2 starUv = uv - vel * exp(-md * 5.0) * 0.018;
+    float2 starGrid = floor(starUv * float2(220.0, 140.0));
     float starRnd = hash21(starGrid);
-    if (starRnd > 0.992) {
-        float2 cellUv = fract(uv * float2(220.0, 140.0)) - 0.5;
+    if (starRnd > 0.991) {
+        float2 cellUv = fract(starUv * float2(220.0, 140.0)) - 0.5;
         float d = length(cellUv);
         float twinkle = 0.55 + 0.45 * sin(u.time * (2.0 + starRnd * 5.0) + starRnd * 40.0);
-        col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6);
+        float nearBoost = 1.0 + exp(-md * 5.5) * (0.9 + u.mouseEnergy * 1.4);
+        col += float3(0.85, 0.94, 1.0) * smoothstep(0.24, 0.0, d) * twinkle * (0.7 + u.treble * 0.6) * nearBoost;
     }
 
     col *= 1.0 - smoothstep(0.55, 1.35, r) * 0.45;
@@ -113,7 +141,10 @@ static float3 renderNebula(float2 uv, constant Uniforms& u) {
 }
 
 static float3 renderLiquid(float2 uv, constant Uniforms& u) {
-    float2 p = (uv - 0.5) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float2 mp = (u.mouse - 0.5) * float2(aspect, 1.0);
+    float md = length(p - mp);
     float t = u.time * 0.35;
 
     float3 col = mix(float3(0.02, 0.025, 0.055), float3(0.05, 0.03, 0.11), uv.y);
@@ -125,46 +156,51 @@ static float3 renderLiquid(float2 uv, constant Uniforms& u) {
         float amp = (0.14 + 0.04 * fi) * (1.0 + (u.bass * 0.55 + u.beat * 0.35) * u.glow);
         float yOff = -0.18 + fi * 0.095;
 
+        // Cursor smoothly parts and ripples the silk ribbons
+        float mPush = exp(-md * md * 9.0) * (p.y - mp.y) * (0.45 + u.mouseEnergy * 0.9);
         float wave = sin(p.x * freq + t * speed + fi * 1.3) * amp
-                   + cos(p.x * freq * 1.7 - t * speed * 0.8) * amp * 0.45;
+                   + cos(p.x * freq * 1.7 - t * speed * 0.8) * amp * 0.45
+                   + mPush;
         float dist = abs(p.y - yOff - wave);
         float glowBand = 0.018 / (dist + 0.016);
         float sharpCore = smoothstep(0.025, 0.0, dist);
 
         float3 ribbonCol = 0.5 + 0.5 * cos(float3(0.0, 1.8, 3.6) + fi * 0.85 + p.x * 0.9 + t * 0.4);
-        col += ribbonCol * (glowBand * 0.13 + sharpCore * 0.28) * (0.72 + u.mid * 0.5 + u.beat * 0.35 * u.glow);
+        col += ribbonCol * (glowBand * 0.13 + sharpCore * 0.28) * (0.72 + u.mid * 0.5 + u.beat * 0.35 * u.glow + exp(-md * 4.5) * u.mouseEnergy * 0.45);
     }
 
     float bloom = exp(-length(p * float2(0.8, 1.4)) * 1.9);
     col += float3(0.18, 0.45, 0.85) * bloom * (0.14 + u.bass * 0.25 * u.glow);
+    col += float3(0.28, 0.78, 0.98) * exp(-md * 5.2) * (0.08 + u.mouseEnergy * 0.28);
     return col;
 }
 
 static float3 renderHorizon(float2 uv, constant Uniforms& u) {
-    float horizon = 0.44;
+    float horizon = 0.44 + (u.mouse.y - 0.5) * 0.03;
+    float camShift = (u.mouse.x - 0.5) * 0.14;
     float3 col = float3(0.012, 0.016, 0.04);
 
     if (uv.y >= horizon) {
-        float sy = (uv.y - horizon) / (1.0 - horizon);
+        float sy = (uv.y - horizon) / max(0.001, 1.0 - horizon);
         float3 skyTop = float3(0.015, 0.02, 0.065);
         float3 skyMid = float3(0.09, 0.06, 0.24);
         float3 skyLow = float3(0.28, 0.14, 0.42);
         col = mix(skyLow, skyMid, smoothstep(0.0, 0.38, sy));
         col = mix(col, skyTop, smoothstep(0.32, 1.0, sy));
 
-        float2 sunPos = float2(0.5, horizon + 0.07);
+        float2 sunPos = float2(0.5 + camShift * 0.45, horizon + 0.07);
         float2 dp = (uv - sunPos) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
         float sd = length(dp);
         float sunGlow = exp(-sd * (3.6 - u.bass * 0.9 * u.glow));
         col += float3(0.32, 0.82, 0.98) * sunGlow * (0.36 + (u.bass * 0.5 + u.beat * 0.45) * u.glow);
         col += float3(0.95, 0.38, 0.72) * exp(-sd * 7.5) * (0.32 + u.beat * 0.4 * u.glow);
 
-        float c = fbm(float2(uv.x * 3.5 + u.time * 0.03, sy * 4.0));
+        float c = fbm(float2(uv.x * 3.5 + u.time * 0.03 + camShift, sy * 4.0));
         col += float3(0.18, 0.22, 0.45) * smoothstep(0.45, 0.82, c) * (1.0 - sy) * 0.32;
     } else {
         float depth = max(0.008, horizon - uv.y);
         float z = 0.26 / depth;
-        float x = (uv.x - 0.5) * (u.resolution.x / max(1.0, u.resolution.y)) * z;
+        float x = (uv.x - 0.5 - camShift * 0.5) * (u.resolution.x / max(1.0, u.resolution.y)) * z;
 
         float zScroll = z + u.time * 1.45;
         float2 coord = float2(x * 1.25, zScroll * 0.85);
@@ -176,7 +212,7 @@ static float3 renderHorizon(float2 uv, constant Uniforms& u) {
         float3 gridCol = mix(float3(0.18, 0.92, 0.96), float3(0.75, 0.32, 0.98), clamp(abs(x) * 0.22, 0.0, 1.0));
         col = floorBase + gridCol * line * fade * (0.62 + (u.bass * 0.65 + u.beat * 0.5) * u.glow);
 
-        float refl = exp(-abs(uv.x - 0.5) * 4.5) * exp(-depth * 7.0);
+        float refl = exp(-abs(uv.x - (0.5 + camShift * 0.45)) * 4.5) * exp(-depth * 7.0);
         col += float3(0.35, 0.78, 1.0) * refl * (0.32 + u.bass * 0.4 * u.glow);
     }
 
@@ -186,9 +222,14 @@ static float3 renderHorizon(float2 uv, constant Uniforms& u) {
 }
 
 static float3 renderBlackhole(float2 uv, constant Uniforms& u) {
-    float2 p = (uv - 0.5) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
-    float r = length(p);
-    float ang = atan2(p.y, p.x);
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float2 mp = (u.mouse - 0.5) * float2(aspect, 1.0);
+    float md = length(p - mp);
+    // Subtle gravitational lensing shift toward cursor
+    float2 lp = p - (p - mp) * exp(-md * md * 9.0) * (0.06 + u.mouseEnergy * 0.12);
+    float r = length(lp);
+    float ang = atan2(lp.y, lp.x);
     float t = u.time * 0.45;
 
     float swirl = ang + 1.8 / (r + 0.12) - t;
@@ -196,7 +237,7 @@ static float3 renderBlackhole(float2 uv, constant Uniforms& u) {
     float ringRadius = 0.22 + u.bass * 0.03 * u.glow;
 
     float halo = exp(-abs(r - ringRadius) * 13.0) * (0.85 + plasma * 1.15);
-    float outerDisk = exp(-abs(p.y * 4.2 + sin(p.x * 3.0) * 0.05) * 5.0) * exp(-r * 2.2) * (0.6 + plasma);
+    float outerDisk = exp(-abs(lp.y * 4.2 + sin(lp.x * 3.0) * 0.05) * 5.0) * exp(-r * 2.2) * (0.6 + plasma);
 
     float3 col = float3(0.008, 0.01, 0.022);
     float3 gold = float3(1.0, 0.62, 0.22);
@@ -206,6 +247,7 @@ static float3 renderBlackhole(float2 uv, constant Uniforms& u) {
     col += mix(ember, gold, plasma) * halo * (0.95 + (u.bass * 0.8 + u.beat * 0.7) * u.glow);
     col += mix(gold, float3(1.0, 0.92, 0.78), 0.4) * outerDisk * (0.65 + u.mid * 0.5);
     col += blueRim * exp(-abs(r - ringRadius * 0.92) * 32.0) * (0.55 + u.beat * 0.8 * u.glow);
+    col += mix(gold, blueRim, 0.5) * exp(-md * 5.5) * (0.08 + u.mouseEnergy * 0.32);
 
     float shadow = smoothstep(ringRadius * 0.72, ringRadius * 0.88, r);
     col *= shadow;
@@ -214,35 +256,42 @@ static float3 renderBlackhole(float2 uv, constant Uniforms& u) {
     float sr = hash21(sg);
     if (sr > 0.992 && r > ringRadius * 1.25) {
         float2 cu = fract(uv * float2(200.0, 120.0)) - 0.5;
-        col += float3(0.85, 0.92, 1.0) * smoothstep(0.22, 0.0, length(cu)) * 0.7;
+        col += float3(0.85, 0.92, 1.0) * smoothstep(0.22, 0.0, length(cu)) * (0.7 + exp(-md * 5.0) * u.mouseEnergy * 0.9);
     }
     return col;
 }
 
 static float3 renderPrism(float2 uv, constant Uniforms& u) {
-    float2 p = (uv - 0.5) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 p = (uv - 0.5) * float2(aspect, 1.0);
+    float2 mp = (u.mouse - 0.5) * float2(aspect, 1.0);
+    float md = length(p - mp);
     float t = u.time * 0.28;
 
-    float2 z = p * 2.4;
+    float2 wp = p + (p - mp) * exp(-md * md * 7.0) * (0.12 + u.mouseEnergy * 0.24);
+    float2 z = wp * 2.4;
     float v = 0.0;
     for (int i = 0; i < 4; i++) {
         z = float2(
             sin(z.y * 1.4 + t + float(i) * 1.1),
             cos(z.x * 1.4 - t * 0.85 + float(i) * 0.9)
-        ) + p * (1.1 + u.bass * 0.25 * u.glow);
+        ) + wp * (1.1 + u.bass * 0.25 * u.glow);
         v += exp(-abs(z.x * z.y) * 5.0);
     }
     v *= 0.28;
 
     float3 base = float3(0.015, 0.018, 0.036);
-    float3 prismCol = 0.5 + 0.5 * cos(float3(0.0, 2.0, 4.0) + v * 3.2 + t * 0.6 + p.x * 1.4 + u.treble * 1.2);
-    float3 col = base + prismCol * pow(v, 1.45) * (0.85 + (u.mid * 0.55 + u.beat * 0.55) * u.glow);
+    float3 prismCol = 0.5 + 0.5 * cos(float3(0.0, 2.0, 4.0) + v * 3.2 + t * 0.6 + wp.x * 1.4 + u.treble * 1.2 + exp(-md * 4.0) * 1.5);
+    float3 col = base + prismCol * pow(v, 1.45) * (0.85 + (u.mid * 0.55 + u.beat * 0.55) * u.glow + exp(-md * 4.5) * u.mouseEnergy * 0.55);
     col *= 1.0 - smoothstep(0.55, 1.35, length(p)) * 0.42;
     return col;
 }
 
 static float3 renderTunnel(float2 uv, constant Uniforms& u) {
-    float2 p = (uv - 0.5) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    // Smoothly steer the warp tunnel vanishing point toward cursor
+    float2 steer = (u.mouse - 0.5) * float2(aspect, 1.0) * 0.22;
+    float2 p = (uv - 0.5) * float2(aspect, 1.0) - steer;
     float r = max(0.03, length(p));
     float ang = atan2(p.y, p.x);
     float t = u.time * (1.25 + u.bass * 0.45 * u.glow);
@@ -287,6 +336,11 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
     private let startTime = CACurrentMediaTime()
+    private var lastDrawAt = CACurrentMediaTime()
+
+    private var smoothMouse = SIMD2<Float>(0.5, 0.5)
+    private var mouseVel = SIMD2<Float>(0, 0)
+    private var mouseEnergy: Float = 0
 
     var currentSnapshot = AudioSnapshot()
 
@@ -339,9 +393,46 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
               let cmdBuf = queue.makeCommandBuffer(),
               let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
+        let now = CACurrentMediaTime()
+        let dt = Float(min(0.05, max(0.001, now - lastDrawAt)))
+        lastDrawAt = now
+
+        // Track global cursor relative to this display's window frame (zero permissions needed)
+        if let winFrame = window?.frame, winFrame.width > 1, winFrame.height > 1 {
+            let loc = NSEvent.mouseLocation
+            if winFrame.contains(loc) {
+                let target = SIMD2<Float>(
+                    Float((loc.x - winFrame.minX) / winFrame.width),
+                    Float((loc.y - winFrame.minY) / winFrame.height)
+                )
+                let prev = smoothMouse
+                let lerpRate = min(1.0, dt * 11.0)
+                smoothMouse += (target - smoothMouse) * lerpRate
+                let instantVel = (smoothMouse - prev) / max(0.008, dt)
+                let clampedVel = SIMD2<Float>(
+                    max(-1.6, min(1.6, instantVel.x)),
+                    max(-1.6, min(1.6, instantVel.y))
+                )
+                mouseVel += (clampedVel - mouseVel) * min(1.0, dt * 9.0)
+                let speed = hypot(clampedVel.x, clampedVel.y)
+                let targetEnergy = min(1.0, speed * 1.15)
+                if targetEnergy > mouseEnergy {
+                    mouseEnergy += (targetEnergy - mouseEnergy) * min(1.0, dt * 10.0)
+                } else {
+                    mouseEnergy = max(0, mouseEnergy - dt * 0.95)
+                }
+            } else {
+                mouseVel *= max(0, 1.0 - dt * 5.0)
+                mouseEnergy = max(0, mouseEnergy - dt * 1.4)
+            }
+        }
+
         var uniforms = ShaderUniforms(
             resolution: SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)),
-            time: Float(CACurrentMediaTime() - startTime),
+            mouse: smoothMouse,
+            mouseVel: mouseVel,
+            time: Float(now - startTime),
+            mouseEnergy: mouseEnergy,
             bass: currentSnapshot.bass,
             mid: currentSnapshot.mid,
             treble: currentSnapshot.treble,
