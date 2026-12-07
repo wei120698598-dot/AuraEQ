@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import AppKit
+import CoreAudio
 import MediaPlayer
 import WebKit
 
@@ -118,6 +119,14 @@ final class QQMusicService: ObservableObject {
     private var loginWebView: WKWebView?
     private var loginTimer: Timer?
 
+    // CoreAudio output device / headphone jack change monitoring
+    private let audioRouteQueue = DispatchQueue(label: "com.auraeq.audioRouteMonitor")
+    private var monitoredOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var lastOutputDataSource: UInt32 = 0
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var deviceSourceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var deviceJackListenerBlock: AudioObjectPropertyListenerBlock?
+
     private static var persistenceURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("AuraEQ", isDirectory: true)
@@ -130,6 +139,7 @@ final class QQMusicService: ObservableObject {
         player.volume = volume
         refreshLoginState()
         setupRemoteMediaCommands()
+        setupAudioRouteMonitor()
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
@@ -551,16 +561,162 @@ final class QQMusicService: ObservableObject {
         }
         guard !usingFallbackClock else { return }
         if isPlaying {
-            player.pause()
-            isPlaying = false
-            DesktopWallpaperManager.shared.setLyricsActive(false)
-            savePlaybackState()
+            pausePlayback()
         } else {
             player.play()
             isPlaying = true
             DesktopWallpaperManager.shared.setLyricsActive(true)
+            updateNowPlayingInfo()
         }
+    }
+
+    func pausePlayback(reason: String? = nil) {
+        guard isPlaying else { return }
+        player.pause()
+        isPlaying = false
+        DesktopWallpaperManager.shared.setLyricsActive(false)
+        savePlaybackState()
         updateNowPlayingInfo()
+        if let reason, !reason.isEmpty {
+            notice = reason
+        }
+    }
+
+    // MARK: - Auto-Pause on Headphone Unplug or Output Device Change
+    private func setupAudioRouteMonitor() {
+        let initialDevice = Self.queryDefaultOutputDeviceID()
+        monitoredOutputDeviceID = initialDevice
+        lastOutputDataSource = Self.queryOutputDataSource(deviceID: initialDevice)
+        attachPerDeviceRouteListeners(deviceID: initialDevice)
+
+        var defaultAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.handleDefaultOutputDeviceChanged()
+            }
+        }
+        defaultOutputListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddr,
+            audioRouteQueue,
+            block
+        )
+    }
+
+    private func handleDefaultOutputDeviceChanged() {
+        let newDevice = Self.queryDefaultOutputDeviceID()
+        let oldDevice = monitoredOutputDeviceID
+        guard newDevice != oldDevice else { return }
+
+        detachPerDeviceRouteListeners(deviceID: oldDevice)
+        monitoredOutputDeviceID = newDevice
+        lastOutputDataSource = Self.queryOutputDataSource(deviceID: newDevice)
+        attachPerDeviceRouteListeners(deviceID: newDevice)
+
+        if oldDevice != AudioDeviceID(kAudioObjectUnknown) {
+            pausePlayback(reason: "音频输出设备已切换，已自动暂停")
+        }
+    }
+
+    private func attachPerDeviceRouteListeners(deviceID: AudioDeviceID) {
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return }
+
+        var sourceAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceID, &sourceAddr) {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.monitoredOutputDeviceID == deviceID else { return }
+                    let newSource = Self.queryOutputDataSource(deviceID: deviceID)
+                    if newSource != self.lastOutputDataSource {
+                        self.lastOutputDataSource = newSource
+                        self.pausePlayback(reason: "耳机/外放设备已切换，已自动暂停")
+                    }
+                }
+            }
+            deviceSourceListenerBlock = block
+            AudioObjectAddPropertyListenerBlock(deviceID, &sourceAddr, audioRouteQueue, block)
+        }
+
+        var jackAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyJackIsConnected,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceID, &jackAddr) {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.monitoredOutputDeviceID == deviceID else { return }
+                    self.pausePlayback(reason: "耳机插孔状态变化，已自动暂停")
+                }
+            }
+            deviceJackListenerBlock = block
+            AudioObjectAddPropertyListenerBlock(deviceID, &jackAddr, audioRouteQueue, block)
+        }
+    }
+
+    private func detachPerDeviceRouteListeners(deviceID: AudioDeviceID) {
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return }
+        if let block = deviceSourceListenerBlock {
+            var sourceAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(deviceID, &sourceAddr, audioRouteQueue, block)
+            deviceSourceListenerBlock = nil
+        }
+        if let block = deviceJackListenerBlock {
+            var jackAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyJackIsConnected,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(deviceID, &jackAddr, audioRouteQueue, block)
+            deviceJackListenerBlock = nil
+        }
+    }
+
+    private nonisolated static func queryDefaultOutputDeviceID() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size,
+            &devID
+        )
+        return status == noErr ? devID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private nonisolated static func queryOutputDataSource(deviceID: AudioDeviceID) -> UInt32 {
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return 0 }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return 0 }
+        var source: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &source)
+        return status == noErr ? source : 0
     }
 
     func playNext(fromEnded: Bool = false) {

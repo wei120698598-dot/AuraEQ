@@ -61,15 +61,20 @@ PLIST
 # Code-sign the app bundle with a stable identity (SHA-1 hash avoids UTF-8 CN issues)
 # so macOS TCC remembers System Audio Capture permission across launches and rebuilds.
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+SIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
   SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
     | awk '/Developer ID Application|Apple Development/ {print $2; exit}')
 fi
 if [ -n "$SIGN_IDENTITY" ]; then
   echo "Signing app bundle with identity: $SIGN_IDENTITY"
-  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.auraeq.desktop" "$APP_BUNDLE"
+  if [ -n "$SIGN_KEYCHAIN" ]; then
+    codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --identifier "com.auraeq.desktop" "$APP_BUNDLE"
+  else
+    codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.auraeq.desktop" "$APP_BUNDLE"
+  fi
 else
-  echo "No Apple Development certificate found; falling back to ad-hoc signing."
+  echo "No code-signing certificate found; falling back to ad-hoc signing."
   codesign --force --deep --sign - --identifier "com.auraeq.desktop" "$APP_BUNDLE"
 fi
 
