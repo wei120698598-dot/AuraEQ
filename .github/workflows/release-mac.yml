@@ -26,11 +26,59 @@ jobs:
           swift --version
           xcodebuild -version
 
+      - name: Import fixed release signing certificate (if configured)
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
+            echo "MACOS_CERT_P12 / MACOS_CERT_PASSWORD not set; will fall back to ad-hoc signing."
+            exit 0
+          fi
+
+          CERT_PATH="$RUNNER_TEMP/auraeq-release.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/auraeq-build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+
+          printf "%s" "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$MACOS_CERT_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+
+          # Extract SHA-1 hash (omit -v so fixed self-signed release certs are matched cleanly)
+          CERT_HASH=$(security find-identity -p codesigning "$KEYCHAIN_PATH" | awk '/1\)/ {print $2; exit}')
+          if [ -z "$CERT_HASH" ]; then
+            echo "Failed to locate imported signing identity in temporary keychain."
+            exit 1
+          fi
+
+          echo "Imported fixed signing identity: $CERT_HASH"
+          echo "CODESIGN_IDENTITY=$CERT_HASH" >> "$GITHUB_ENV"
+          echo "CODESIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
       - name: Build native AuraEQ.app (arm64)
         run: |
           chmod +x mac/build_app.sh
           ./mac/build_app.sh
           codesign --verify --deep --strict mac/dist/AuraEQ.app
+          codesign -dvv mac/dist/AuraEQ.app 2>&1 | grep -E "Authority|Identifier|Signature" || true
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/auraeq-release.p12"
+          if [ -f "$RUNNER_TEMP/auraeq-build.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/auraeq-build.keychain-db" || true
+          fi
 
       - name: Package DMG and ZIP
         run: |
@@ -66,14 +114,14 @@ jobs:
           Pure native **Swift + Metal + AppKit + CoreAudio Process Tap** desktop live wallpaper, 64-band real-time audio visualizer, 7 kinetic desktop lyric styles, and built-in QQ Music player.
 
           ### Highlights
-          - **6 Native 5K Metal Shaders** (Nebula with 2D GPU smoke-parting interaction, Liquid Aurora, Cyber Horizon, Blackhole, Prism, Warp Tunnel + Transparent Overlay mode)
+          - **7 Native 5K Metal Shaders** (Nebula with 2D GPU smoke-parting interaction, Liquid Aurora, Cyber Horizon, Blackhole, Prism, Warp Tunnel, 3D Wireframe Mesh Tunnel + Transparent Overlay mode)
           - **Zero Virtual Soundcard**: Native macOS 14.2+ CoreAudio Process Tap + Accelerate vDSP 64-band FFT
-          - **6 Visualizers + 7 Lyric Engines** (including 1350-particle glyph morphing, drifting stardust & chorus shooting stars)
-          - **Native Control Center Popover**: Zero Space switching, macOS hardware media keys (`F7/F8/F9`, AirPods, Control Center Now Playing), persistent playback history & exact progress resume
+          - **11 Visualizers (+ Off) & 7 Lyric Engines** (3D Pulsar Terrain, Ferrofluid, Tesla Arc, Chladni Cymatics, FlowField, Volumetric Silk Curtain, 3D Echo Vortex, 1350-particle glyph morphing)
+          - **Native Control Center Popover**: Zero Space switching, macOS hardware media keys (`F7/F8/F9`, AirPods, Control Center Now Playing), auto-pause on headphone unplug / output device switch, persistent playback history & exact progress resume
 
           ### Installation (macOS 14.2+ Apple Silicon)
           1. Download `AuraEQ-macOS-arm64.dmg`, open it, and drag **AuraEQ.app** into **Applications**.
-          2. Since cloud CI builds are ad-hoc signed, run this once in Terminal if macOS Gatekeeper blocks the first launch:
+          2. Since community builds use a fixed self-signed certificate (`AuraEQ Release Signing`, so macOS remembers your permissions across upgrades), run this once in Terminal on the first install if Gatekeeper blocks launch:
              ```bash
              xattr -cr /Applications/AuraEQ.app
              ```

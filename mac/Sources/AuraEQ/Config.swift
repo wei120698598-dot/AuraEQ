@@ -3,7 +3,7 @@ import AppKit
 import simd
 
 enum VisualizerStyle: String, Codable, CaseIterable, Identifiable {
-    case bars, radial, wave, galaxy, mirror, orbit
+    case bars, radial, wave, galaxy, terrain, ferrofluid, arc, cymatics, flowfield, curtain, vortex, off
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -11,14 +11,30 @@ enum VisualizerStyle: String, Codable, CaseIterable, Identifiable {
         case .radial: return "双环星环"
         case .wave: return "流体声波"
         case .galaxy: return "星系粒子"
-        case .mirror: return "对称脉冲"
-        case .orbit: return "全息轨道"
+        case .terrain: return "声波山脉"
+        case .ferrofluid: return "磁流体"
+        case .arc: return "高压电弧"
+        case .cymatics: return "声学共振"
+        case .flowfield: return "流体场线"
+        case .curtain: return "流光丝幕"
+        case .vortex: return "回声光环"
+        case .off: return "关闭"
+        }
+    }
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "mirror": self = .terrain
+        case "orbit": self = .ferrofluid
+        case "kaleido", "helix", "oscilloscope": self = .flowfield
+        case "aurora", "meshTunnel": self = .bars
+        default: self = VisualizerStyle(rawValue: raw) ?? .bars
         }
     }
 }
 
 enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
-    case alpine, amber, aurora, blackhole, prism, tunnel, transparent
+    case alpine, amber, aurora, blackhole, prism, tunnel, meshTunnel, transparent
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -28,6 +44,7 @@ enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
         case .blackhole: return "黑洞"
         case .prism: return "棱镜"
         case .tunnel: return "隧道"
+        case .meshTunnel: return "网格虫洞"
         case .transparent: return "透明"
         }
     }
@@ -39,8 +56,13 @@ enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
         case .blackhole: return 3
         case .prism: return 4
         case .tunnel: return 5
+        case .meshTunnel: return 6
         case .transparent: return -1
         }
+    }
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = WallpaperPreset(rawValue: raw) ?? .alpine
     }
 }
 
@@ -101,6 +123,8 @@ struct PaletteColors {
                 return PaletteColors(c1: hex(0xF472B6), c2: hex(0x38BDF8), c3: hex(0xA78BFA))
             case .tunnel:
                 return PaletteColors(c1: hex(0x22F5E6), c2: hex(0xA855F7), c3: hex(0xFF3D8B))
+            case .meshTunnel:
+                return PaletteColors(c1: hex(0x22F5FF), c2: hex(0x2563EB), c3: hex(0x818CF8))
             default:
                 return PaletteColors(c1: hex(0x36F1FF), c2: hex(0x8B7DFF), c3: hex(0xFF4D9E))
             }
@@ -109,7 +133,7 @@ struct PaletteColors {
 
     static func hex(_ v: UInt32) -> NSColor {
         NSColor(
-            red: CGFloat((v >> 16) & 0xFF) / 255.0,
+            srgbRed: CGFloat((v >> 16) & 0xFF) / 255.0,
             green: CGFloat((v >> 8) & 0xFF) / 255.0,
             blue: CGFloat(v & 0xFF) / 255.0,
             alpha: 1.0

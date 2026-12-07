@@ -89,9 +89,9 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         try? scProc.run()
 
         let scenes: [(WallpaperPreset, VisualizerStyle, ColorTheme, LyricStyle, String, String, String)] = [
-            (.alpine, .bars, .cyber, .particle, "星海随节拍倾泻在桌面之上", "AuraEQ · Native Metal 5K", "preview-nebula.png"),
-            (.blackhole, .orbit, .sunset, .neon, "引力光环与重低音同频共振", "AuraEQ · Blackhole × Orbit", "preview-blackhole.png"),
-            (.tunnel, .galaxy, .cyber, .wavetext, "穿越超光速声波星系隧道", "AuraEQ · Tunnel × Galaxy", "preview-tunnel.png"),
+            (.alpine, .terrain, .cyber, .particle, "星海随节拍倾泻在桌面之上", "AuraEQ · Native Metal 5K", "preview-nebula.png"),
+            (.blackhole, .ferrofluid, .sunset, .neon, "液态磁场与重低音同频共振", "AuraEQ · Blackhole × Ferrofluid", "preview-blackhole.png"),
+            (.tunnel, .arc, .cyber, .wavetext, "穿越超光速高压声波隧道", "AuraEQ · Tunnel × Arc", "preview-tunnel.png"),
         ]
         var captured = Set<Int>()
 

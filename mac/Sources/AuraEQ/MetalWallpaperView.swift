@@ -28,6 +28,17 @@ struct WaterSimUniforms {
     var damping: Float
 }
 
+struct MeshTunnelUniforms {
+    var aspect: Float
+    var time: Float
+    var travel: Float
+    var bass: Float
+    var beat: Float
+    var activeFade: Float
+    var steerX: Float
+    var steerY: Float
+}
+
 private let metalShaderSource = """
 #include <metal_stdlib>
 using namespace metal;
@@ -60,56 +71,6 @@ struct WaterSimUniforms {
     float moving;
     float damping;
 };
-
-// Real 2D Shallow-Water Wave Equation GPU Compute Kernel (320x180 ping-pong heightfield)
-kernel void water_sim_kernel(
-    texture2d<float, access::read> prevTex [[texture(0)]],
-    texture2d<float, access::read> currTex [[texture(1)]],
-    texture2d<float, access::write> nextTex [[texture(2)]],
-    constant WaterSimUniforms& w [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint width = nextTex.get_width();
-    uint height = nextTex.get_height();
-    if (gid.x >= width || gid.y >= height) return;
-
-    // Absorbing boundary at screen edges
-    if (gid.x == 0 || gid.y == 0 || gid.x == width - 1 || gid.y == height - 1) {
-        nextTex.write(float4(0.0), gid);
-        return;
-    }
-
-    // 8-neighbor isotropic Laplacian (smooth circular/V-wake wave propagation without grid artifacts)
-    float l  = currTex.read(uint2(gid.x - 1, gid.y)).r;
-    float r  = currTex.read(uint2(gid.x + 1, gid.y)).r;
-    float d  = currTex.read(uint2(gid.x, gid.y - 1)).r;
-    float u  = currTex.read(uint2(gid.x, gid.y + 1)).r;
-    float ul = currTex.read(uint2(gid.x - 1, gid.y + 1)).r;
-    float ur = currTex.read(uint2(gid.x + 1, gid.y + 1)).r;
-    float dl = currTex.read(uint2(gid.x - 1, gid.y - 1)).r;
-    float dr = currTex.read(uint2(gid.x + 1, gid.y - 1)).r;
-
-    float avg = (l + r + u + d) * 0.2 + (ul + ur + dl + dr) * 0.05;
-    float prev = prevTex.read(gid).r;
-    float next = (avg * 2.0 - prev) * w.damping;
-
-    // Inject razor-thin continuous blade disturbance along this frame's cursor path
-    if (w.moving > 0.5) {
-        float2 uv = (float2(gid) + 0.5) / float2(float(width), float(height));
-        float2 p = uv * float2(w.aspect, 1.0);
-        float2 a = w.prevMouse * float2(w.aspect, 1.0);
-        float2 b = w.currMouse * float2(w.aspect, 1.0);
-        float2 ba = b - a;
-        float h = clamp(dot(p - a, ba) / max(1e-6, dot(ba, ba)), 0.0, 1.0);
-        float dist = length(p - (a + ba * h));
-        // Sharp blade-tip profile (radius ~0.011 in normalized screen height)
-        float impulse = exp(-(dist * dist) / 0.00013) * min(0.65, 0.14 + w.speed * 0.42);
-        next -= impulse;
-    }
-
-    next = clamp(next, -1.2, 1.2);
-    nextTex.write(float4(next, 0.0, 0.0, 1.0), gid);
-}
 
 // Real 2D Smoke Velocity & Density Advection GPU Compute Kernel (256x144 RGBA16F ping-pong)
 // RG = fluid velocity (vx, vy), B = cleared/thinned smoke channel, A = displaced edge wisp
@@ -452,6 +413,139 @@ static float3 renderTunnel(float2 uv, constant Uniforms& u) {
     return col;
 }
 
+static float3 renderMeshTunnelBg(float2 uv, constant Uniforms& u) {
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 steer = (u.mouse - 0.5) * float2(aspect, 1.0) * 0.12;
+    float2 p = (uv - 0.5) * float2(aspect, 1.0) - steer;
+    float r = length(p);
+    // Crisp pitch-black abyss with a tight electric-cyan glow strictly hugging the inner tunnel throat
+    float throat = exp(-pow((r - 0.21) / 0.075, 2.0)) * smoothstep(0.13, 0.19, r);
+    float3 base = float3(0.001, 0.002, 0.006);
+    float3 glowCol = float3(0.00, 0.22, 0.36) * throat * (0.75 + (u.bass * 0.55 + u.beat * 0.45) * u.glow);
+    return base + glowCol;
+}
+
+struct MeshTunnelUniforms {
+    float aspect;
+    float time;
+    float travel;
+    float bass;
+    float beat;
+    float activeFade;
+    float steerX;
+    float steerY;
+};
+
+struct MeshVertexOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+static float2 meshTunnelCenter(float wz) {
+    return float2(
+        sin(wz * 0.16) * 0.32 + cos(wz * 0.09) * 0.16,
+        cos(wz * 0.14) * 0.24 + sin(wz * 0.08) * 0.14
+    );
+}
+
+// 100% GPU procedural 3D displaced triangulated wireframe tunnel (0 CPU trig, 0 vertex buffer!)
+vertex MeshVertexOut mesh_vertex(
+    constant MeshTunnelUniforms& m [[buffer(0)]],
+    const device float* bands [[buffer(1)]],
+    uint vid [[vertex_id]])
+{
+    constexpr int ringCount = 48;
+    constexpr int segs = 54;
+    constexpr float dz = 0.35;
+    constexpr float zNear = 0.46;
+    constexpr float baseRadius = 2.65;
+    constexpr float focalY = 1.56;
+
+    int lineIdx = int(vid >> 1);
+    int endBit = int(vid & 1);
+    int cellIdx = lineIdx / 3;
+    int edgeType = lineIdx % 3;
+    int r0 = cellIdx / segs;
+    int s0 = cellIdx % segs;
+
+    MeshVertexOut out;
+    if (r0 >= ringCount || (edgeType > 0 && r0 + 1 >= ringCount)) {
+        out.position = float4(2.0, 2.0, 0.0, 1.0);
+        out.color = float4(0.0);
+        return out;
+    }
+
+    int r = r0;
+    int s = s0;
+    if (endBit == 1) {
+        if (edgeType == 0) {
+            s = (s0 + 1) % segs;
+        } else if (edgeType == 1) {
+            r = r0 + 1;
+        } else {
+            r = r0 + 1;
+            s = (s0 + 1) % segs;
+        }
+    }
+
+    int baseIdx = int(floor(m.travel / dz));
+    float fracZ = m.travel - float(baseIdx) * dz;
+    float2 camCenter = meshTunnelCenter(m.travel);
+
+    int worldIdx = baseIdx + r;
+    float worldZ = float(worldIdx) * dz;
+    float relZ = max(0.24, zNear + float(r) * dz - fracZ);
+    float depthT = float(r) / float(ringCount - 1);
+    float2 tc = meshTunnelCenter(worldZ);
+    float bend = 1.0 - exp(-relZ * 0.24);
+    float offX = (tc.x - camCenter.x) * bend + m.steerX * depthT;
+    float offY = (tc.y - camCenter.y) * bend + m.steerY * depthT;
+
+    int ringBand = min(63, int((1.0 - depthT) * 40.0));
+    float ringAudio = bands[ringBand] * m.activeFade * 0.24;
+    float wzF = float(worldIdx);
+
+    float ang = float(s) / float(segs) * 6.28318530718 + m.time * 0.075;
+    int sym = s <= (segs / 2) ? s : (segs - s);
+    int bIdx = min(63, int(float(sym) / float(segs / 2) * 46.0));
+    float fft = bands[bIdx] * m.activeFade;
+
+    float n1 = sin(ang * 3.0 + wzF * 0.36) * 0.25;
+    float n2 = cos(ang * 5.0 - wzF * 0.60) * 0.17;
+    float n3 = sin(ang * 8.0 + wzF * 1.10) * 0.11;
+    float n4 = cos(ang * 13.0 - wzF * 1.52) * 0.06;
+    float radial = baseRadius + n1 + n2 + n3 + n4 + (fft * 0.26 + ringAudio + m.beat * 0.12) * (0.45 + 0.55 * (1.0 - depthT));
+
+    float vx = cos(ang) * radial + offX;
+    float vy = sin(ang) * radial + offY;
+    float focalX = focalY / max(0.5, m.aspect);
+    out.position = float4((vx / relZ) * focalX, (vy / relZ) * focalY, 0.0, 1.0);
+
+    // Iconic electric-cyan throat + deep cobalt-blue wireframe
+    float colorDepthT = float(r0) / float(ringCount - 1);
+    float throatGlow = pow(colorDepthT, 1.35);
+    float farFade = (r0 == ringCount - 1) ? 0.55 : 1.0;
+    float3 cThroat = float3(0.08, 0.96, 1.00);
+    float3 cOuter  = float3(0.10, 0.34, 0.98);
+
+    if (edgeType == 0) {
+        float rMix = 0.25 + throatGlow * 0.75;
+        float3 rgb = mix(cOuter, cThroat, rMix);
+        float a = min(1.0, (0.34 + throatGlow * 0.62 + m.beat * 0.14) * farFade);
+        out.color = float4(rgb, a);
+    } else {
+        float sMix = throatGlow * 0.42;
+        float3 rgb = mix(cOuter, cThroat, sMix);
+        float a = min(1.0, (0.18 + throatGlow * 0.42 + m.bass * 0.08) * farFade);
+        out.color = float4(rgb, a);
+    }
+    return out;
+}
+
+fragment float4 mesh_fragment(MeshVertexOut in [[stage_in]]) {
+    return in.color;
+}
+
 fragment float4 aura_fragment(VertexOut in [[stage_in]],
                               constant Uniforms& u [[buffer(0)]],
                               texture2d<float> waterTex [[texture(0)]]) {
@@ -464,24 +558,83 @@ fragment float4 aura_fragment(VertexOut in [[stage_in]],
     else if (u.mode == 2) color = renderHorizon(in.uv, u);
     else if (u.mode == 3) color = renderBlackhole(in.uv, u);
     else if (u.mode == 4) color = renderPrism(in.uv, u);
-    else color = renderTunnel(in.uv, u);
+    else if (u.mode == 5) color = renderTunnel(in.uv, u);
+    else color = renderMeshTunnelBg(in.uv, u);
 
     color = color / (1.0 + color * 0.35);
     return float4(color, 1.0);
 }
 """
 
+/// Process-wide cache for compiled Metal shader pipelines so multi-screen and display switches
+/// never recompile the 5K shader library on the main thread (eliminates 200-500ms hitch).
+private final class SharedMetalPipelines {
+    static var cached: SharedMetalPipelines?
+    static var cachedDeviceID: ObjectIdentifier?
+
+    let pipelineState: MTLRenderPipelineState
+    let meshPipelineState: MTLRenderPipelineState?
+    let smokeSimPipeline: MTLComputePipelineState?
+
+    private init?(device: MTLDevice, pixelFormat: MTLPixelFormat) {
+        do {
+            let library = try device.makeLibrary(source: metalShaderSource, options: nil)
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: "aura_vertex")
+            desc.fragmentFunction = library.makeFunction(name: "aura_fragment")
+            desc.colorAttachments[0].pixelFormat = pixelFormat
+            desc.colorAttachments[0].isBlendingEnabled = true
+            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+
+            if let mv = library.makeFunction(name: "mesh_vertex"),
+               let mf = library.makeFunction(name: "mesh_fragment") {
+                let mDesc = MTLRenderPipelineDescriptor()
+                mDesc.vertexFunction = mv
+                mDesc.fragmentFunction = mf
+                mDesc.colorAttachments[0].pixelFormat = pixelFormat
+                mDesc.colorAttachments[0].isBlendingEnabled = true
+                mDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+                mDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+                mDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                mDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+                self.meshPipelineState = try device.makeRenderPipelineState(descriptor: mDesc)
+            } else {
+                self.meshPipelineState = nil
+            }
+
+            if let smokeFn = library.makeFunction(name: "smoke_sim_kernel") {
+                self.smokeSimPipeline = try device.makeComputePipelineState(function: smokeFn)
+            } else {
+                self.smokeSimPipeline = nil
+            }
+        } catch {
+            NSLog("AuraEQ Metal pipeline error: \(error)")
+            return nil
+        }
+    }
+
+    static func resolve(device: MTLDevice, pixelFormat: MTLPixelFormat) -> SharedMetalPipelines? {
+        let devID = ObjectIdentifier(device)
+        if let existing = cached, cachedDeviceID == devID {
+            return existing
+        }
+        let created = SharedMetalPipelines(device: device, pixelFormat: pixelFormat)
+        cached = created
+        cachedDeviceID = devID
+        return created
+    }
+}
+
 final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
-    // Retained 2D Shallow-Water Wave Engine (available for future water-surface presets)
-    private var waterSimPipeline: MTLComputePipelineState?
-    private var waterTextures: [MTLTexture] = []
-    private var waterIdx = 0
-    private let waterW = 320
-    private let waterH = 180
+    private var meshPipelineState: MTLRenderPipelineState?
+    private let meshVertCount = 48 * 54 * 6
+    private var meshTravel: Float = 0
 
-    // 2D Smoke Velocity & Density Advection Engine for Nebula
+    // 2D Smoke Velocity & Density Advection Engine for Nebula (lazily allocated only when Nebula is active)
     private var smokeSimPipeline: MTLComputePipelineState?
     private var smokeTextures: [MTLTexture] = []
     private var smokeIdx = 0
@@ -500,13 +653,30 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
 
     var currentSnapshot = AudioSnapshot()
 
+    /// One-shot request: next rendered frame is copied back and downsampled off the main thread
+    /// into a lightweight shared CGImage (~4-6 MB) for inactive Space shells.
+    private var frameCaptureHandler: ((CGImage) -> Void)?
+    private var frameCaptureMaxWidth: Int = 1440
+
+    func captureNextFrame(maxWidth: Int = 1440, _ handler: @escaping (CGImage) -> Void) {
+        frameCaptureMaxWidth = maxWidth
+        frameCaptureHandler = handler
+    }
+
     init(frame: CGRect) {
         let dev = MTLCreateSystemDefaultDevice()
         super.init(frame: frame, device: dev)
         self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         self.colorPixelFormat = .bgra8Unorm
         self.layer?.isOpaque = false
-        self.preferredFramesPerSecond = 60
+        // Full native Retina resolution for razor-sharp 5K/4K shaders & wireframe lines,
+        // double-buffered (maximumDrawableCount = 2) + sRGB + 30fps to stay lean.
+        self.autoResizeDrawable = true
+        if let metalLayer = self.layer as? CAMetalLayer {
+            metalLayer.maximumDrawableCount = 2
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        }
+        self.preferredFramesPerSecond = 30
         self.enableSetNeedsDisplay = false
         self.isPaused = false
         self.delegate = self
@@ -522,73 +692,37 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
     }
 
     private func setupPipeline(device: MTLDevice) {
-        do {
-            let library = try device.makeLibrary(source: metalShaderSource, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = library.makeFunction(name: "aura_vertex")
-            desc.fragmentFunction = library.makeFunction(name: "aura_fragment")
-            desc.colorAttachments[0].pixelFormat = colorPixelFormat
-            desc.colorAttachments[0].isBlendingEnabled = true
-            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+        if let shared = SharedMetalPipelines.resolve(device: device, pixelFormat: colorPixelFormat) {
+            self.pipelineState = shared.pipelineState
+            self.meshPipelineState = shared.meshPipelineState
+            self.smokeSimPipeline = shared.smokeSimPipeline
+        }
+    }
 
-            if let waterFn = library.makeFunction(name: "water_sim_kernel") {
-                self.waterSimPipeline = try device.makeComputePipelineState(function: waterFn)
-            }
-            if let smokeFn = library.makeFunction(name: "smoke_sim_kernel") {
-                self.smokeSimPipeline = try device.makeComputePipelineState(function: smokeFn)
-            }
-
-            let texDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r16Float,
-                width: waterW,
-                height: waterH,
-                mipmapped: false
-            )
-            texDesc.usage = [.shaderRead, .shaderWrite]
-            texDesc.storageMode = .shared
-            let zeroBytes = [UInt16](repeating: 0, count: waterW * waterH)
-            waterTextures = (0..<3).compactMap { _ in
-                guard let tex = device.makeTexture(descriptor: texDesc) else { return nil }
-                zeroBytes.withUnsafeBytes { ptr in
-                    if let base = ptr.baseAddress {
-                        tex.replace(
-                            region: MTLRegionMake2D(0, 0, waterW, waterH),
-                            mipmapLevel: 0,
-                            withBytes: base,
-                            bytesPerRow: waterW * MemoryLayout<UInt16>.stride
-                        )
-                    }
+    private func ensureSmokeTextures(device: MTLDevice) {
+        guard smokeTextures.isEmpty else { return }
+        let smokeDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: smokeW,
+            height: smokeH,
+            mipmapped: false
+        )
+        smokeDesc.usage = [.shaderRead, .shaderWrite]
+        smokeDesc.storageMode = .shared
+        let zeroSmoke = [UInt16](repeating: 0, count: smokeW * smokeH * 4)
+        smokeTextures = (0..<2).compactMap { _ in
+            guard let tex = device.makeTexture(descriptor: smokeDesc) else { return nil }
+            zeroSmoke.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    tex.replace(
+                        region: MTLRegionMake2D(0, 0, smokeW, smokeH),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: smokeW * MemoryLayout<UInt16>.stride * 4
+                    )
                 }
-                return tex
             }
-
-            let smokeDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: smokeW,
-                height: smokeH,
-                mipmapped: false
-            )
-            smokeDesc.usage = [.shaderRead, .shaderWrite]
-            smokeDesc.storageMode = .shared
-            let zeroSmoke = [UInt16](repeating: 0, count: smokeW * smokeH * 4)
-            smokeTextures = (0..<2).compactMap { _ in
-                guard let tex = device.makeTexture(descriptor: smokeDesc) else { return nil }
-                zeroSmoke.withUnsafeBytes { ptr in
-                    if let base = ptr.baseAddress {
-                        tex.replace(
-                            region: MTLRegionMake2D(0, 0, smokeW, smokeH),
-                            mipmapLevel: 0,
-                            withBytes: base,
-                            bytesPerRow: smokeW * MemoryLayout<UInt16>.stride * 4
-                        )
-                    }
-                }
-                return tex
-            }
-        } catch {
-            NSLog("AuraEQ Metal pipeline error: \(error)")
+            return tex
         }
     }
 
@@ -669,33 +803,38 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             mouseEnergy = max(0, mouseEnergy - dt * 1.3)
         }
 
-        // Step 1: Run 2D Smoke Velocity & Density Advection compute kernel when Nebula is active
-        if cfg.wallpaperPreset.shaderIndex == 0,
-           let simPipe = smokeSimPipeline,
-           smokeTextures.count == 2,
-           let compEnc = cmdBuf.makeComputeCommandEncoder() {
-            let srcTex = smokeTextures[smokeIdx]
-            let dstTex = smokeTextures[(smokeIdx + 1) % 2]
+        // Step 1: Run 2D Smoke Velocity & Density Advection compute kernel only when Nebula is active
+        if cfg.wallpaperPreset.shaderIndex == 0, let dev = device {
+            ensureSmokeTextures(device: dev)
+            if let simPipe = smokeSimPipeline,
+               smokeTextures.count == 2,
+               let compEnc = cmdBuf.makeComputeCommandEncoder() {
+                let srcTex = smokeTextures[smokeIdx]
+                let dstTex = smokeTextures[(smokeIdx + 1) % 2]
 
-            var simU = WaterSimUniforms(
-                prevMouse: rawPrev,
-                currMouse: rawCurr,
-                aspect: Float(drawableSize.width / max(1.0, drawableSize.height)),
-                speed: cursorSpeed,
-                moving: cursorMoving,
-                damping: 0.978
-            )
+                var simU = WaterSimUniforms(
+                    prevMouse: rawPrev,
+                    currMouse: rawCurr,
+                    aspect: Float(drawableSize.width / max(1.0, drawableSize.height)),
+                    speed: cursorSpeed,
+                    moving: cursorMoving,
+                    damping: 0.978
+                )
 
-            compEnc.setComputePipelineState(simPipe)
-            compEnc.setTexture(srcTex, index: 0)
-            compEnc.setTexture(dstTex, index: 1)
-            compEnc.setBytes(&simU, length: MemoryLayout<WaterSimUniforms>.stride, index: 0)
-            let tg = MTLSize(width: 16, height: 16, depth: 1)
-            let grid = MTLSize(width: (smokeW + 15) / 16, height: (smokeH + 15) / 16, depth: 1)
-            compEnc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
-            compEnc.endEncoding()
+                compEnc.setComputePipelineState(simPipe)
+                compEnc.setTexture(srcTex, index: 0)
+                compEnc.setTexture(dstTex, index: 1)
+                compEnc.setBytes(&simU, length: MemoryLayout<WaterSimUniforms>.stride, index: 0)
+                let tg = MTLSize(width: 16, height: 16, depth: 1)
+                let grid = MTLSize(width: (smokeW + 15) / 16, height: (smokeH + 15) / 16, depth: 1)
+                compEnc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                compEnc.endEncoding()
 
-            smokeIdx = (smokeIdx + 1) % 2
+                smokeIdx = (smokeIdx + 1) % 2
+            }
+        } else if !smokeTextures.isEmpty {
+            // Release smoke compute textures when switching away from Nebula
+            smokeTextures.removeAll()
         }
 
         // Step 2: Render full-resolution 5K Metal wallpaper
@@ -721,7 +860,98 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             encoder.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+
+        // Step 3: 100% GPU-computed 3D Displaced Triangulated Wireframe Tunnel (0 CPU trig, 0 vertex buffer!)
+        var meshU = MeshTunnelUniforms(
+            aspect: Float(drawableSize.width / max(1.0, drawableSize.height)),
+            time: Float(now - startTime),
+            travel: meshTravel,
+            bass: currentSnapshot.bass,
+            beat: currentSnapshot.beat * Float(cfg.bassGlow),
+            activeFade: currentSnapshot.activeFade,
+            steerX: (smoothMouse.x - 0.5) * 0.35,
+            steerY: (smoothMouse.y - 0.5) * 0.35
+        )
+        let bands64 = currentSnapshot.bands
+        if cfg.wallpaperPreset == .meshTunnel, let meshPipe = meshPipelineState {
+            let speed: Float = 1.85 + currentSnapshot.bass * 1.6 + meshU.beat * 0.95
+            meshTravel += dt * speed
+            meshU.travel = meshTravel
+            encoder.setRenderPipelineState(meshPipe)
+            encoder.setVertexBytes(&meshU, length: MemoryLayout<MeshTunnelUniforms>.stride, index: 0)
+            bands64.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    encoder.setVertexBytes(base, length: 64 * MemoryLayout<Float>.stride, index: 1)
+                }
+            }
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: meshVertCount)
+        }
+
         encoder.endEncoding()
+
+        // Optional low-res offscreen snapshot pass (keeps swapchain framebufferOnly = true, saving ~60-80 MB RAM)
+        if let handler = frameCaptureHandler, let dev = device {
+            frameCaptureHandler = nil
+            let fullW = max(1, Int(drawableSize.width))
+            let fullH = max(1, Int(drawableSize.height))
+            let capW = min(frameCaptureMaxWidth, fullW)
+            let capH = max(1, Int(Double(fullH) * Double(capW) / Double(fullW)))
+
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: colorPixelFormat, width: capW, height: capH, mipmapped: false
+            )
+            desc.storageMode = .shared
+            desc.usage = [.renderTarget, .shaderRead]
+
+            if let capTex = dev.makeTexture(descriptor: desc) {
+                let capRPD = MTLRenderPassDescriptor()
+                capRPD.colorAttachments[0].texture = capTex
+                capRPD.colorAttachments[0].loadAction = .clear
+                capRPD.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                capRPD.colorAttachments[0].storeAction = .store
+
+                if let capEnc = cmdBuf.makeRenderCommandEncoder(descriptor: capRPD) {
+                    var capUniforms = uniforms
+                    capUniforms.resolution = SIMD2<Float>(Float(capW), Float(capH))
+                    capEnc.setRenderPipelineState(pipeline)
+                    capEnc.setFragmentBytes(&capUniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+                    if smokeTextures.count == 2 {
+                        capEnc.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
+                    }
+                    capEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+
+                    if cfg.wallpaperPreset == .meshTunnel, let meshPipe = meshPipelineState {
+                        capEnc.setRenderPipelineState(meshPipe)
+                        capEnc.setVertexBytes(&meshU, length: MemoryLayout<MeshTunnelUniforms>.stride, index: 0)
+                        bands64.withUnsafeBytes { ptr in
+                            if let base = ptr.baseAddress {
+                                capEnc.setVertexBytes(base, length: 64 * MemoryLayout<Float>.stride, index: 1)
+                            }
+                        }
+                        capEnc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: meshVertCount)
+                    }
+                    capEnc.endEncoding()
+
+                    cmdBuf.addCompletedHandler { _ in
+                        DispatchQueue.global(qos: .utility).async {
+                            let bpr = capW * 4
+                            var bytes = [UInt8](repeating: 0, count: bpr * capH)
+                            capTex.getBytes(&bytes, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, capW, capH), mipmapLevel: 0)
+                            let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+                            let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                            guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+                                  let img = CGImage(
+                                    width: capW, height: capH, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr,
+                                    space: srgb, bitmapInfo: info,
+                                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+                                  ) else { return }
+                            handler(img)
+                        }
+                    }
+                }
+            }
+        }
+
         cmdBuf.present(drawable)
         cmdBuf.commit()
     }
