@@ -53,6 +53,7 @@ final class DesktopWallpaperManager {
     private var lastLyricsActive = true
     private var lastSnapshotPreset: WallpaperPreset?
     private var snapshotWork: DispatchWorkItem?
+    private var spaceConfirmWork: DispatchWorkItem?
 
     // One-time cleanup keys from the legacy WallpaperMirror approach (restores user's system wallpaper cleanly)
     private let legacyMirrorDir: URL = {
@@ -103,7 +104,15 @@ final class DesktopWallpaperManager {
         restoreLegacyMirroredWallpapersIfNeeded()
         guard ConfigStore.shared.config.enabled else { return }
         ensureActiveSpaceShells()
-        scheduleSnapshotRefresh(after: 0.45, force: false)
+        // Re-verify briefly after the Space transition animation settles (fullscreen backdrop updates)
+        spaceConfirmWork?.cancel()
+        let confirm = DispatchWorkItem { [weak self] in
+            guard let self, ConfigStore.shared.config.enabled else { return }
+            self.ensureActiveSpaceShells()
+            self.scheduleSnapshotRefresh(after: 0.25, force: false)
+        }
+        spaceConfirmWork = confirm
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: confirm)
     }
 
     // MARK: - Display Rig & Per-Space Shell Management
@@ -206,19 +215,81 @@ final class DesktopWallpaperManager {
         rig.activeShell = shell
     }
 
-    /// Ensures the active Desktop Space on each display hosts the display's shared live renderer,
-    /// while inactive Space shells hold only the lightweight shared half-resolution snapshot.
+    /// Detects whether `screen` is currently displaying a native macOS Fullscreen App Space.
+    /// Uses ONLY owner + layer + bounds (never `kCGWindowName`, which is redacted without Screen Recording permission):
+    /// macOS WindowManager spawns its "Fullscreen Backdrop" at `kCGDesktopWindowLevel + 1` (-2147483622)
+    /// exclusively on Fullscreen App Spaces, whereas normal Desktop Spaces only have Wallpaper at -2147483624.
+    private func isFullscreenSpace(on screen: NSScreen, windows: [[String: Any]], primaryMaxY: CGFloat) -> Bool {
+        let cgFrame = CGRect(
+            x: screen.frame.origin.x,
+            y: primaryMaxY - screen.frame.maxY,
+            width: screen.frame.width,
+            height: screen.frame.height
+        )
+        let desktopBaseLevel = Int(CGWindowLevelForKey(.desktopWindow))
+        let hidesMenuBar = abs(screen.visibleFrame.height - screen.frame.height) <= 2
+
+        for info in windows {
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
+
+            let matchesScreen =
+                abs(rect.origin.x - cgFrame.origin.x) <= 4 &&
+                abs(rect.origin.y - cgFrame.origin.y) <= 4 &&
+                abs(rect.width - cgFrame.width) <= 4 &&
+                abs(rect.height - cgFrame.height) <= 4
+            guard matchesScreen else { continue }
+
+            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+
+            // WindowManager's Fullscreen Backdrop sits at kCGDesktopWindowLevel + 1 (-2147483622)
+            if owner == "WindowManager" && layer >= desktopBaseLevel && layer < 0 {
+                return true
+            }
+            // Fallback: a normal-layer app window covering 100% of screen.frame with menu bar hidden
+            if hidesMenuBar && layer == 0 && owner != "AuraEQ" && owner != "Dock" && owner != "Window Server" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Ensures each normal Desktop Space hosts the display's shared live renderer,
+    /// while completely ignoring Fullscreen App Spaces (no shell window, Metal & overlay paused).
     private func ensureActiveSpaceShells() {
         let cfg = ConfigStore.shared.config
         guard cfg.enabled else { return }
         let screens = NSScreen.screens
         let count = min(rigs.count, screens.count)
+        let primaryMaxY = screens.first?.frame.maxY ?? 0
+        let onScreenWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
 
         for i in 0..<count {
             let rig = rigs[i]
-            let frame = screens[i].frame
+            let screen = screens[i]
+            let frame = screen.frame
 
-            // Find any existing shells currently on the active Space
+            // Completely skip displays currently showing a Fullscreen App Space
+            if isFullscreenSpace(on: screen, windows: onScreenWindows, primaryMaxY: primaryMaxY) {
+                rig.metalView.isPaused = true
+                rig.overlayView.isHidden = true
+                rig.overlayView.layer?.contents = nil
+                // Clean up any stray shell that might have landed on this fullscreen Space
+                let stray = rig.shells.filter { $0.isOnActiveSpace }
+                for shell in stray {
+                    if rig.activeShell === shell {
+                        rig.liveContainer.removeFromSuperview()
+                        rig.activeShell = nil
+                    }
+                    shell.orderOut(nil)
+                    rig.shells.removeAll { $0 === shell }
+                }
+                continue
+            }
+
+            // Find any existing shells currently on this normal Desktop Space
             let onActive = rig.shells.filter { $0.isOnActiveSpace }
 
             if let target = onActive.first {
@@ -236,7 +307,7 @@ final class DesktopWallpaperManager {
                 rig.metalView.isPaused = false
                 target.orderBack(nil)
             } else {
-                // First time visiting this Space (or we entered a Fullscreen App Space)
+                // First time visiting this normal Desktop Space: create a lightweight Space-bound shell
                 let newShell = makeSpaceShell(frame: frame, rig: rig, cfg: cfg)
                 newShell.orderBack(nil)
 
@@ -247,7 +318,6 @@ final class DesktopWallpaperManager {
                     rig.metalView.draw()
                     newShell.orderBack(nil)
                 } else {
-                    // Fullscreen App Space: desktop-level window cannot sit here; discard shell & save GPU
                     newShell.orderOut(nil)
                     rig.metalView.isPaused = true
                 }
