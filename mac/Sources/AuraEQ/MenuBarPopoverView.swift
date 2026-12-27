@@ -327,36 +327,52 @@ private struct MusicTabView: View {
                         ForEach(Array(music.queue.enumerated()), id: \.offset) { idx, song in
                             let isCurr = music.currentSong?.mid == song.mid
                             let savedProg = music.isViewingHistory ? music.savedProgress(for: song.mid) : nil
-                            Button {
-                                Task { await music.playIndex(idx) }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(isCurr ? "▶" : String(format: "%02d", idx + 1))
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(isCurr ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white.opacity(0.35))
-                                        .frame(width: 18)
-                                    Text(song.name)
-                                        .font(.system(size: 12, weight: isCurr ? .semibold : .regular))
-                                        .foregroundStyle(isCurr ? .white : .white.opacity(0.88))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if let prog = savedProg, prog.position > 5, (prog.duration <= 0 || prog.position < prog.duration - 8) {
-                                        Text(fmtTime(prog.position))
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(Color(red: 0.37, green: 0.85, blue: 0.96).opacity(0.8))
+                            let liked = music.isLiked(song)
+                            HStack(spacing: 4) {
+                                Button {
+                                    Task { await music.playIndex(idx) }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(isCurr ? "▶" : String(format: "%02d", idx + 1))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(isCurr ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white.opacity(0.35))
+                                            .frame(width: 18)
+                                        Text(song.name)
+                                            .font(.system(size: 12, weight: isCurr ? .semibold : .regular))
+                                            .foregroundStyle(isCurr ? .white : .white.opacity(0.88))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if let prog = savedProg, prog.position > 5, (prog.duration <= 0 || prog.position < prog.duration - 8) {
+                                            Text(fmtTime(prog.position))
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(Color(red: 0.37, green: 0.85, blue: 0.96).opacity(0.8))
+                                        }
+                                        Text(song.singer)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.white.opacity(0.44))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: 76, alignment: .trailing)
                                     }
-                                    Text(song.singer)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.white.opacity(0.44))
-                                        .lineLimit(1)
-                                        .frame(maxWidth: 88, alignment: .trailing)
+                                    .padding(.leading, 10)
+                                    .padding(.vertical, 8)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(isCurr ? Color.white.opacity(0.11) : .clear)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    Task { await music.toggleLike(song) }
+                                } label: {
+                                    Image(systemName: liked ? "heart.fill" : "heart")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(liked ? Color(red: 1.0, green: 0.31, blue: 0.43) : .white.opacity(0.28))
+                                        .frame(width: 26, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.trailing, 4)
+                                .help(liked ? "取消喜欢" : "添加到我喜欢")
                             }
-                            .buttonStyle(.plain)
+                            .background(isCurr ? Color.white.opacity(0.11) : .clear)
                             Divider().overlay(Color.white.opacity(0.05))
                         }
 
@@ -390,11 +406,25 @@ private struct MusicTabView: View {
 
             // Apple Music style Playback Deck
             VStack(spacing: 8) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(music.currentSong.map { "\($0.name) - \($0.singer)" } ?? "未在播放")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                    if let curr = music.currentSong {
+                        let liked = music.isLiked(curr)
+                        Button {
+                            Task { await music.toggleLike(curr) }
+                        } label: {
+                            Image(systemName: liked ? "heart.fill" : "heart")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(liked ? Color(red: 1.0, green: 0.31, blue: 0.43) : .white.opacity(0.55))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(liked ? "取消喜欢" : "添加到我喜欢")
+                    }
                     Spacer()
                     let displayTime = isDraggingSeek ? (dragSeekRatio * music.duration) : music.currentTime
                     Text("\(fmtTime(displayTime)) / \(fmtTime(music.duration))")

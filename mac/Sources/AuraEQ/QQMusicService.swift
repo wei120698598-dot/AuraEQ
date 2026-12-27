@@ -9,7 +9,30 @@ struct QqSong: Identifiable, Equatable, Codable {
     let mid: String
     let name: String
     let singer: String
+    var songId: Int
+    var songType: Int
     var id: String { mid }
+
+    init(mid: String, name: String, singer: String, songId: Int = 0, songType: Int = 0) {
+        self.mid = mid
+        self.name = name
+        self.singer = singer
+        self.songId = songId
+        self.songType = songType
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mid, name, singer, songId, songType
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mid = try c.decode(String.self, forKey: .mid)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.singer = try c.decode(String.self, forKey: .singer)
+        self.songId = try c.decodeIfPresent(Int.self, forKey: .songId) ?? 0
+        self.songType = try c.decodeIfPresent(Int.self, forKey: .songType) ?? 0
+    }
 }
 
 struct PlayHistoryEntry: Identifiable, Equatable, Codable {
@@ -98,6 +121,10 @@ final class QQMusicService: ObservableObject {
 
     @Published var isLoggedIn: Bool = false
     @Published var userUin: String = ""
+    @Published var likedMids: Set<String> = []
+
+    private var favoritePlaylistId: String? = nil
+    private var likingMids: Set<String> = []
 
     private var activeSearchQuery: String = ""
     private var activeSearchPage: Int = 1
@@ -267,8 +294,27 @@ final class QQMusicService: ObservableObject {
         userUin = isLoggedIn ? Self.extractUin(ck) : ""
     }
 
+    @discardableResult
+    func refreshCookiesFromStore() async -> String? {
+        let header: String = await withCheckedContinuation { continuation in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                let qqCookies = cookies.filter { $0.domain.contains("qq.com") }
+                let joined = qqCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                continuation.resume(returning: joined)
+            }
+        }
+        guard Self.hasAuthCookie(header) else { return nil }
+        if header != ConfigStore.shared.config.qqCookie {
+            ConfigStore.shared.config.qqCookie = header
+            refreshLoginState()
+        }
+        return header
+    }
+
     func logout() {
         ConfigStore.shared.config.qqCookie = ""
+        likedMids.removeAll()
+        favoritePlaylistId = nil
         refreshLoginState()
         Task { await loadPlaylists() }
     }
@@ -361,11 +407,14 @@ final class QQMusicService: ObservableObject {
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let d = json["data"] as? [String: Any] {
                 if let mymusic = d["mymusic"] as? [[String: Any]] {
-                    for m in mymusic {
+                    for (idx, m) in mymusic.enumerated() {
                         let id = Self.idString(m["id"])
                         let title = (m["title"] as? String) ?? "我喜欢"
                         let cnt = (m["num0"] as? Int) ?? 0
                         if !id.isEmpty && id != "0" && !result.contains(where: { $0.id == id }) {
+                            if idx == 0 || title == "我喜欢" {
+                                favoritePlaylistId = id
+                            }
                             result.append(QqPlaylist(id: id, name: title, count: cnt))
                         }
                     }
@@ -392,6 +441,11 @@ final class QQMusicService: ObservableObject {
         }
 
         self.playlists = result
+        if let favId = favoritePlaylistId, Self.hasAuthCookie(cookie) {
+            Task { await refreshLikedMids(disstid: favId) }
+        } else if !Self.hasAuthCookie(cookie) {
+            likedMids.removeAll()
+        }
         if queue.isEmpty {
             if !savedLastPlaylistId.isEmpty, let savedPl = result.first(where: { $0.id == savedLastPlaylistId }) {
                 await selectPlaylist(savedPl)
@@ -882,12 +936,301 @@ final class QQMusicService: ObservableObject {
         DesktopWallpaperManager.shared.updateLyric(text: text, prev: prev, next: next, song: songLabel)
     }
 
+    // MARK: - Like / Unlike ("我喜欢")
+    func isLiked(_ song: QqSong) -> Bool {
+        likedMids.contains(song.mid)
+    }
+
+    func toggleLike(_ song: QqSong) async {
+        let cookie = ConfigStore.shared.config.qqCookie
+        guard Self.hasAuthCookie(cookie) else {
+            notice = "请先登录 QQ 音乐后再喜欢或取消喜欢歌曲"
+            return
+        }
+        guard !likingMids.contains(song.mid) else { return }
+        likingMids.insert(song.mid)
+        defer { likingMids.remove(song.mid) }
+
+        let wasLiked = likedMids.contains(song.mid)
+        let shouldLike = !wasLiked
+
+        // Optimistic UI update
+        if shouldLike {
+            likedMids.insert(song.mid)
+        } else {
+            likedMids.remove(song.mid)
+        }
+
+        // Resolve numeric songId/songType (required by PlaylistDetailWrite)
+        var resolvedId = song.songId
+        var resolvedType = song.songType
+        if resolvedId <= 0 {
+            let detail = await fetchSongDetail(songmid: song.mid)
+            resolvedId = detail.songId
+            resolvedType = detail.songType
+        }
+        guard resolvedId > 0 else {
+            // Revert on lookup failure
+            if wasLiked { likedMids.insert(song.mid) } else { likedMids.remove(song.mid) }
+            notice = "未能获取歌曲 ID，\(shouldLike ? "喜欢" : "取消喜欢")失败"
+            return
+        }
+
+        var result = await setFavoriteSong(songId: resolvedId, songmid: song.mid, songType: resolvedType, like: shouldLike, cookie: cookie)
+        if !result.ok, let refreshedCookie = await refreshCookiesFromStore(), refreshedCookie != cookie {
+            result = await setFavoriteSong(songId: resolvedId, songmid: song.mid, songType: resolvedType, like: shouldLike, cookie: refreshedCookie)
+        }
+        guard result.ok else {
+            if wasLiked { likedMids.insert(song.mid) } else { likedMids.remove(song.mid) }
+            let detail = result.error.map { " (\($0))" } ?? ""
+            notice = "\(shouldLike ? "喜欢" : "取消喜欢")失败\(detail)"
+            return
+        }
+        notice = ""
+
+        // Update cached songId on matching entries in queue & activeSong
+        if let idx = queue.firstIndex(where: { $0.mid == song.mid }), queue[idx].songId <= 0 {
+            queue[idx].songId = resolvedId
+            queue[idx].songType = resolvedType
+        }
+        if activeSong?.mid == song.mid, activeSong?.songId ?? 0 <= 0 {
+            activeSong?.songId = resolvedId
+            activeSong?.songType = resolvedType
+        }
+
+        // Keep "我喜欢" playlist count & queue synchronized without interrupting playback
+        if let favId = favoritePlaylistId {
+            if let pIdx = playlists.firstIndex(where: { $0.id == favId }) {
+                let p = playlists[pIdx]
+                let nextCount = max(0, p.count + (shouldLike ? 1 : -1))
+                playlists[pIdx] = QqPlaylist(id: p.id, name: p.name, count: nextCount)
+            }
+            if activePlaylistId == favId && !isViewingHistory {
+                if shouldLike {
+                    if !queue.contains(where: { $0.mid == song.mid }) {
+                        var updated = song
+                        updated.songId = resolvedId
+                        updated.songType = resolvedType
+                        queue.insert(updated, at: 0)
+                        totalSongs += 1
+                        if currentIndex >= 0 { currentIndex += 1 }
+                    }
+                } else if let rmIdx = queue.firstIndex(where: { $0.mid == song.mid }) {
+                    queue.remove(at: rmIdx)
+                    totalSongs = max(0, totalSongs - 1)
+                    if currentIndex == rmIdx {
+                        currentIndex = -1
+                    } else if currentIndex > rmIdx {
+                        currentIndex -= 1
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshLikedMids(disstid: String) async {
+        guard let url = URL(string: "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=1&disstid=\(disstid)&format=json"),
+              let data = await fetchData(url: url, cookie: ConfigStore.shared.config.qqCookie),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["songlist"] as? [[String: Any]] else {
+            return
+        }
+        var mids = Set<String>()
+        mids.reserveCapacity(list.count)
+        for item in list {
+            let mid = (item["songmid"] as? String) ?? (item["mid"] as? String) ?? ""
+            if !mid.isEmpty {
+                mids.insert(mid)
+            }
+        }
+        self.likedMids = mids
+    }
+
+    private func fetchSongDetail(songmid: String) async -> (songId: Int, songType: Int) {
+        let cookie = ConfigStore.shared.config.qqCookie
+        let uin = Self.extractUin(cookie)
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0, "uin": uin],
+            "song": [
+                "module": "music.pf_song_detail_svr",
+                "method": "get_song_detail_yqq",
+                "param": ["song_mid": songmid, "song_type": 0]
+            ]
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let body = try? JSONSerialization.data(withJSONObject: payload),
+              let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let track = ((json["song"] as? [String: Any])?["data"] as? [String: Any])?["track_info"] as? [String: Any] else {
+            return (0, 0)
+        }
+        let sid = Self.intValue(track["id"])
+        let stype = Self.intValue(track["type"])
+        return (sid, stype)
+    }
+
+    private func setFavoriteSong(songId: Int, songmid: String, songType: Int, like: Bool, cookie: String) async -> (ok: Bool, error: String?) {
+        if like {
+            let legacy = await setFavoriteSongLegacy(songId: songId, songmid: songmid, songType: songType, like: true, cookie: cookie)
+            if legacy.ok {
+                return (true, nil)
+            }
+            return (false, "legacy=\(legacy.error ?? "unknown")")
+        }
+        let uin = Self.extractUin(cookie)
+        let gtk = Self.extractGtk(cookie)
+        let key = Self.extractAuthKey(cookie)
+        let param: [String: Any] = [
+            "dirId": 201,
+            "bFmtUtf8": true,
+            "v_songInfo": [
+                ["songId": songId, "songType": songType]
+            ]
+        ]
+        let payload: [String: Any] = [
+            "comm": [
+                "ct": 24,
+                "cv": 4747474,
+                "platform": "yqq.json",
+                "uin": uin,
+                "g_tk": gtk,
+                "authst": key
+            ],
+            "req_0": [
+                "module": "music.musicasset.PlaylistDetailWrite",
+                "method": like ? "AddSonglist" : "DelSonglist",
+                "param": param
+            ]
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg?g_tk=\(gtk)"),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return (false, "请求构造失败")
+        }
+        guard let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie) else {
+            return (false, "网络请求失败")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (false, "响应解析失败")
+        }
+        let topCode = json["code"] as? Int ?? -1
+        if topCode != 0 {
+            return (false, "code=\(topCode)")
+        }
+        guard let req0 = json["req_0"] as? [String: Any] else {
+            return (false, "缺少 req_0")
+        }
+        let reqCode = req0["code"] as? Int ?? -1
+        if reqCode != 0 {
+            let legacy = await setFavoriteSongLegacy(songId: songId, songmid: songmid, songType: songType, like: like, cookie: cookie)
+            if legacy.ok {
+                return (true, nil)
+            }
+            let legacyErr = legacy.error.map { ", legacy=\($0)" } ?? ""
+            return (false, "req0.code=\(reqCode)\(legacyErr)")
+        }
+        let reqData = req0["data"] as? [String: Any]
+        let retCode = reqData?["retCode"] as? Int ?? 0
+        if retCode != 0 {
+            let legacy = await setFavoriteSongLegacy(songId: songId, songmid: songmid, songType: songType, like: like, cookie: cookie)
+            if legacy.ok {
+                return (true, nil)
+            }
+            let legacyErr = legacy.error.map { ", legacy=\($0)" } ?? ""
+            let msg = (reqData?["message"] as? String) ?? (reqData?["msg"] as? String) ?? ""
+            return (false, (msg.isEmpty ? "retCode=\(retCode)" : "retCode=\(retCode) \(msg)") + legacyErr)
+        }
+        return (true, nil)
+    }
+
+    private func setFavoriteSongLegacy(songId: Int, songmid: String, songType: Int, like: Bool, cookie: String) async -> (ok: Bool, error: String?) {
+        let gtk = Self.extractGtk(cookie)
+        let uin = Self.extractUin(cookie)
+        let urlStr: String
+        let formBody: String
+        if like {
+            urlStr = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=\(gtk)&g_tk_new_20200303=\(gtk)"
+            let params: [String: String] = [
+                "loginUin": uin,
+                "hostUin": "0",
+                "format": "json",
+                "inCharset": "utf8",
+                "outCharset": "utf-8",
+                "notice": "0",
+                "platform": "yqq.post",
+                "needNewCode": "0",
+                "uin": uin,
+                "midlist": songmid,
+                "typelist": "13",
+                "dirid": "201",
+                "addtype": "",
+                "formsender": "4",
+                "source": "153",
+                "r2": "0",
+                "r3": "1",
+                "utf8": "1",
+                "g_tk": "\(gtk)"
+            ]
+            formBody = params.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        } else {
+            urlStr = "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=\(gtk)&g_tk_new_20200303=\(gtk)"
+            let params: [String: String] = [
+                "loginUin": uin,
+                "hostUin": "0",
+                "format": "json",
+                "inCharset": "utf8",
+                "outCharset": "utf-8",
+                "notice": "0",
+                "platform": "yqq.post",
+                "needNewCode": "0",
+                "uin": uin,
+                "dirid": "201",
+                "ids": "\(songId)",
+                "source": "103",
+                "types": "\(songType)",
+                "formsender": "4",
+                "flag": "2",
+                "utf8": "1",
+                "from": "3",
+                "g_tk": "\(gtk)"
+            ]
+            formBody = params.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        }
+        guard let url = URL(string: urlStr),
+              let body = formBody.data(using: .utf8) else {
+            return (false, "bad_url")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.httpBody = body
+        guard let data = try? await URLSession.shared.data(for: req).0 else {
+            return (false, "network")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = json["code"] as? Int else {
+            return (false, "parse")
+        }
+        if code == 0 {
+            return (true, nil)
+        }
+        let msg = (json["msg"] as? String) ?? (json["message"] as? String) ?? ""
+        return (false, msg.isEmpty ? "\(code)" : "\(code) \(msg)")
+    }
+
     // MARK: - HTTP Helpers
     private func fetchData(url: URL, method: String = "GET", body: Data? = nil, cookie: String? = nil) async -> Data? {
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.httpMethod = method
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+        if method == "POST", body != nil {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         if let c = cookie, !c.isEmpty {
             req.setValue(c, forHTTPHeaderField: "Cookie")
         }
@@ -951,7 +1294,13 @@ final class QQMusicService: ObservableObject {
             let singer = (item["singer"] as? [[String: Any]])?
                 .compactMap { $0["name"] as? String }
                 .joined(separator: " / ") ?? ""
-            return QqSong(mid: mid, name: name, singer: singer)
+            return QqSong(
+                mid: mid,
+                name: name,
+                singer: singer,
+                songId: Self.intValue(item["id"]),
+                songType: Self.intValue(item["type"])
+            )
         }
     }
 
@@ -971,10 +1320,15 @@ final class QQMusicService: ObservableObject {
                 let singer = (item["singer"] as? [[String: Any]])?
                     .compactMap { $0["name"] as? String }
                     .joined(separator: " / ") ?? ""
+                let sid = Self.intValue(item["songid"] ?? item["id"])
+                let stype = Self.intValue(item["songtype"] ?? item["type"])
                 if !mid.isEmpty && !name.isEmpty {
-                    songs.append(QqSong(mid: mid, name: name, singer: singer))
+                    songs.append(QqSong(mid: mid, name: name, singer: singer, songId: sid, songType: stype))
                 }
             }
+        }
+        if disstid == favoritePlaylistId && !songs.isEmpty {
+            likedMids.formUnion(songs.map { $0.mid })
         }
         let loaded = offset + songs.count
         return (songs, max(total, loaded), total > loaded && !songs.isEmpty)
@@ -1002,7 +1356,13 @@ final class QQMusicService: ObservableObject {
             let songs: [QqSong] = list.compactMap { item in
                 guard let mid = item["mid"] as? String, let name = item["name"] as? String, !mid.isEmpty else { return nil }
                 let singer = (item["singer"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: " / ") ?? ""
-                return QqSong(mid: mid, name: name, singer: singer)
+                return QqSong(
+                    mid: mid,
+                    name: name,
+                    singer: singer,
+                    songId: Self.intValue(item["id"]),
+                    songType: Self.intValue(item["type"])
+                )
             }
             return (songs, total, page * 30 < total && !songs.isEmpty)
         }
@@ -1017,7 +1377,7 @@ final class QQMusicService: ObservableObject {
         }
         let songs: [QqSong] = list.compactMap { item in
             guard let mid = item["mid"] as? String, let name = item["name"] as? String else { return nil }
-            return QqSong(mid: mid, name: name, singer: (item["singer"] as? String) ?? "")
+            return QqSong(mid: mid, name: name, singer: (item["singer"] as? String) ?? "", songId: Self.intValue(item["id"]))
         }
         return (songs, songs.count, false)
     }
@@ -1077,6 +1437,33 @@ final class QQMusicService: ObservableObject {
         if let s = v as? String { return s }
         if let n = v as? NSNumber { return n.stringValue }
         return ""
+    }
+
+    static func intValue(_ v: Any?) -> Int {
+        if let i = v as? Int { return i }
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String, let i = Int(s) { return i }
+        return 0
+    }
+
+    static func extractAuthKey(_ cookie: String) -> String {
+        let parts = cookie.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+        for prefix in ["qm_keyst=", "qqmusic_key=", "p_skey=", "skey="] {
+            if let match = parts.first(where: { $0.hasPrefix(prefix) }) {
+                let val = String(match.dropFirst(prefix.count))
+                if !val.isEmpty { return val }
+            }
+        }
+        return ""
+    }
+
+    static func extractGtk(_ cookie: String) -> Int {
+        let key = extractAuthKey(cookie)
+        var hash: Int64 = 5381
+        for scalar in key.unicodeScalars {
+            hash = hash &+ Int64(Int32(truncatingIfNeeded: hash) &<< 5) &+ Int64(scalar.value)
+        }
+        return Int(hash & 0x7fffffff)
     }
 
     static func parseLrc(_ raw: String) -> [LrcLine] {
