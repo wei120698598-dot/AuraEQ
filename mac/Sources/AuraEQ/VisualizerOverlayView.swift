@@ -326,6 +326,8 @@ final class VisualizerOverlayView: NSView {
                 drawBars(ctx, w: w, h: h, cfg: cfg, pal: pal)
             case .radial:
                 drawRadial(ctx, w: w, h: h, cfg: cfg, pal: pal)
+            case .djRing:
+                drawDJRing(ctx, w: w, h: h, cfg: cfg, pal: pal)
             case .wave:
                 drawWave(ctx, w: w, h: h, cfg: cfg, pal: pal)
             case .galaxy:
@@ -697,6 +699,113 @@ final class VisualizerOverlayView: NSView {
         ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.6 + CGFloat(snap.beat) * 0.4).cgColor)
         ctx.setLineWidth(1.6)
         ctx.strokeEllipse(in: CGRect(x: cx - baseR, y: cy - baseR, width: baseR * 2, height: baseR * 2))
+        ctx.restoreGState()
+    }
+
+    private func drawDJRing(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
+        let cx = w * 0.5
+        let cy = h * 0.5
+        let minDim = min(w, h)
+        let beat = CGFloat(snap.beat)
+        let bass = CGFloat(snap.bass)
+        let glowBoost = CGFloat(cfg.bassGlow)
+        let pulse = 1.0 + beat * 0.08 * glowBoost + bass * 0.05
+
+        let mainR = minDim * 0.25 * pulse
+        coreAngle += lastDt * (0.28 + bass * 0.5)
+
+        ctx.saveGState()
+
+        // 1. Multi-layer neon concentric rings (magenta -> electric blue -> cyan)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let neonColors: [CGColor] = [
+            NSColor(srgbRed: 1.0, green: 0.15, blue: 0.85, alpha: 0.85).cgColor,
+            NSColor(srgbRed: 0.35, green: 0.30, blue: 1.0, alpha: 0.78).cgColor,
+            NSColor(srgbRed: 0.0, green: 0.92, blue: 1.0, alpha: 0.80).cgColor
+        ]
+        if let grad = CGGradient(colorsSpace: space, colors: neonColors as CFArray, locations: [0.0, 0.52, 1.0]) {
+            let outerR = mainR * 1.62
+            ctx.saveGState()
+            ctx.addEllipse(in: CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2))
+            ctx.clip()
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: cx, y: cy + outerR),
+                end: CGPoint(x: cx, y: cy - outerR),
+                options: []
+            )
+            ctx.restoreGState()
+        }
+
+        // Dark concentric separator rings for the DJ tunnel look
+        let darkRadii: [(scale: CGFloat, lineW: CGFloat)] = [
+            (1.48, minDim * 0.055),
+            (1.25, minDim * 0.048),
+            (1.03, minDim * 0.022)
+        ]
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.92).cgColor)
+        for ring in darkRadii {
+            let rr = mainR * ring.scale
+            ctx.setLineWidth(ring.lineW)
+            ctx.strokeEllipse(in: CGRect(x: cx - rr, y: cy - rr, width: rr * 2, height: rr * 2))
+        }
+
+        // Inner dark core disc
+        let innerR = mainR * 0.98
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.72).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
+
+        // Crisp magenta/cyan rim outline
+        ctx.setStrokeColor(NSColor(srgbRed: 1.0, green: 0.35, blue: 0.95, alpha: 0.9).cgColor)
+        ctx.setLineWidth(max(2.0, minDim * 0.004))
+        ctx.strokeEllipse(in: CGRect(x: cx - mainR, y: cy - mainR, width: mainR * 2, height: mainR * 2))
+
+        // 2. Inner symmetrical white dot-matrix radial spectrum
+        let dotCount = 72
+        let half = dotCount / 2
+        let maxDots = 7
+        let dotR = max(2.2, minDim * 0.0045)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        for i in 0..<dotCount {
+            let angle = CGFloat(i) / CGFloat(dotCount) * .pi * 2 - .pi / 2
+            let dist = i < half ? i : dotCount - 1 - i
+            let idx = min(barCount - 1, Int(Double(dist) / Double(half) * Double(barCount) * 0.85))
+            let val = smooth[idx]
+            let steps = max(1, min(maxDots, Int(val * CGFloat(maxDots) + 1.0)))
+            for s in 0..<steps {
+                let r = innerR - CGFloat(s) * (dotR * 2.55) - dotR * 1.4
+                guard r > minDim * 0.05 else { break }
+                let x = cx + cos(angle) * r
+                let y = cy + sin(angle) * r
+                let alpha = max(0.28, 1.0 - CGFloat(s) * 0.11)
+                ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
+                ctx.fillEllipse(in: CGRect(x: x - dotR, y: y - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
+
+        // 3. Centered horizontal glowing red-orange symmetrical waveform
+        let waveW = min(w * 0.82, mainR * 3.1)
+        let waveBars = 64
+        let stepX = waveW / CGFloat(waveBars)
+        let startX = cx - waveW * 0.5
+        let maxBarH = minDim * 0.105 * (1.0 + beat * 0.25 * glowBoost)
+        let barW = max(2.0, stepX * 0.52)
+
+        for i in 0..<waveBars {
+            let norm = abs(CGFloat(i) / CGFloat(waveBars - 1) - 0.5) * 2.0
+            let idx = min(barCount - 1, Int(norm * CGFloat(barCount - 1) * 0.9))
+            let val = smooth[idx]
+            let env = 0.25 + 0.75 * (1.0 - norm * norm * 0.7)
+            let barH = max(3.0, val * maxBarH * env)
+            let x = startX + CGFloat(i) * stepX + (stepX - barW) * 0.5
+            let red = NSColor(srgbRed: 1.0, green: 0.22 + (1.0 - norm) * 0.22, blue: 0.12, alpha: 0.9)
+            ctx.setFillColor(red.cgColor)
+            let rect = CGRect(x: x, y: cy - barH, width: barW, height: barH * 2)
+            let path = CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+
         ctx.restoreGState()
     }
 

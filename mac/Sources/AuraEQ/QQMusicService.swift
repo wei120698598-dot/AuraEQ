@@ -4,6 +4,7 @@ import AppKit
 import CoreAudio
 import MediaPlayer
 import WebKit
+import CryptoKit
 
 struct QqSong: Identifiable, Equatable, Codable {
     let mid: String
@@ -1025,6 +1026,7 @@ final class QQMusicService: ObservableObject {
                     }
                 }
             }
+            Task { await refreshLikedMids(disstid: favId) }
         }
     }
 
@@ -1070,13 +1072,6 @@ final class QQMusicService: ObservableObject {
     }
 
     private func setFavoriteSong(songId: Int, songmid: String, songType: Int, like: Bool, cookie: String) async -> (ok: Bool, error: String?) {
-        if like {
-            let legacy = await setFavoriteSongLegacy(songId: songId, songmid: songmid, songType: songType, like: true, cookie: cookie)
-            if legacy.ok {
-                return (true, nil)
-            }
-            return (false, "legacy=\(legacy.error ?? "unknown")")
-        }
         let uin = Self.extractUin(cookie)
         let gtk = Self.extractGtk(cookie)
         let key = Self.extractAuthKey(cookie)
@@ -1102,15 +1097,33 @@ final class QQMusicService: ObservableObject {
                 "param": param
             ]
         ]
-        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg?g_tk=\(gtk)"),
-              let body = try? JSONSerialization.data(withJSONObject: payload) else {
+        guard let body = try? JSONSerialization.data(withJSONObject: payload),
+              let bodyText = String(data: body, encoding: .utf8) else {
             return (false, "请求构造失败")
+        }
+        let sign = Self.zzcSign(bodyText)
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musics.fcg?g_tk=\(gtk)&sign=\(sign)") else {
+            return (false, "URL 无效")
         }
         guard let data = await fetchData(url: url, method: "POST", body: body, cookie: cookie) else {
             return (false, "网络请求失败")
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return (false, "响应解析失败")
+        let parsedJson: [String: Any]?
+        if let utf8Json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            parsedJson = utf8Json
+        } else {
+            let gbkEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+            if let gbkStr = String(data: data, encoding: gbkEnc),
+               let utf8Data = gbkStr.data(using: .utf8),
+               let gbkJson = try? JSONSerialization.jsonObject(with: utf8Data) as? [String: Any] {
+                parsedJson = gbkJson
+            } else {
+                parsedJson = nil
+            }
+        }
+        guard let json = parsedJson else {
+            let preview = String(data: data.prefix(40), encoding: .utf8) ?? "\(data.count)B"
+            return (false, "响应解析失败: \(preview)")
         }
         let topCode = json["code"] as? Int ?? -1
         if topCode != 0 {
@@ -1121,109 +1134,41 @@ final class QQMusicService: ObservableObject {
         }
         let reqCode = req0["code"] as? Int ?? -1
         if reqCode != 0 {
-            let legacy = await setFavoriteSongLegacy(songId: songId, songmid: songmid, songType: songType, like: like, cookie: cookie)
-            if legacy.ok {
-                return (true, nil)
-            }
-            let legacyErr = legacy.error.map { ", legacy=\($0)" } ?? ""
-            return (false, "req0.code=\(reqCode)\(legacyErr)")
+            return (false, "req0.code=\(reqCode)")
         }
         let reqData = req0["data"] as? [String: Any]
         let retCode = reqData?["retCode"] as? Int ?? 0
         if retCode != 0 {
-            let legacy = await setFavoriteSongLegacy(songId: songId, songmid: songmid, songType: songType, like: like, cookie: cookie)
-            if legacy.ok {
-                return (true, nil)
-            }
-            let legacyErr = legacy.error.map { ", legacy=\($0)" } ?? ""
             let msg = (reqData?["message"] as? String) ?? (reqData?["msg"] as? String) ?? ""
-            return (false, (msg.isEmpty ? "retCode=\(retCode)" : "retCode=\(retCode) \(msg)") + legacyErr)
+            return (false, msg.isEmpty ? "retCode=\(retCode)" : "retCode=\(retCode) \(msg)")
         }
         return (true, nil)
     }
 
-    private func setFavoriteSongLegacy(songId: Int, songmid: String, songType: Int, like: Bool, cookie: String) async -> (ok: Bool, error: String?) {
-        let gtk = Self.extractGtk(cookie)
-        let uin = Self.extractUin(cookie)
-        let urlStr: String
-        let formBody: String
-        if like {
-            urlStr = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=\(gtk)&g_tk_new_20200303=\(gtk)"
-            let params: [String: String] = [
-                "loginUin": uin,
-                "hostUin": "0",
-                "format": "json",
-                "inCharset": "utf8",
-                "outCharset": "utf-8",
-                "notice": "0",
-                "platform": "yqq.post",
-                "needNewCode": "0",
-                "uin": uin,
-                "midlist": songmid,
-                "typelist": "13",
-                "dirid": "201",
-                "addtype": "",
-                "formsender": "4",
-                "source": "153",
-                "r2": "0",
-                "r3": "1",
-                "utf8": "1",
-                "g_tk": "\(gtk)"
-            ]
-            formBody = params.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
-        } else {
-            urlStr = "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=\(gtk)&g_tk_new_20200303=\(gtk)"
-            let params: [String: String] = [
-                "loginUin": uin,
-                "hostUin": "0",
-                "format": "json",
-                "inCharset": "utf8",
-                "outCharset": "utf-8",
-                "notice": "0",
-                "platform": "yqq.post",
-                "needNewCode": "0",
-                "uin": uin,
-                "dirid": "201",
-                "ids": "\(songId)",
-                "source": "103",
-                "types": "\(songType)",
-                "formsender": "4",
-                "flag": "2",
-                "utf8": "1",
-                "from": "3",
-                "g_tk": "\(gtk)"
-            ]
-            formBody = params.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
-        }
-        guard let url = URL(string: urlStr),
-              let body = formBody.data(using: .utf8) else {
-            return (false, "bad_url")
-        }
-        var req = URLRequest(url: url, timeoutInterval: 8)
-        req.httpMethod = "POST"
-        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        req.httpBody = body
-        guard let data = try? await URLSession.shared.data(for: req).0 else {
-            return (false, "network")
-        }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let code = json["code"] as? Int else {
-            return (false, "parse")
-        }
-        if code == 0 {
-            return (true, nil)
-        }
-        let msg = (json["msg"] as? String) ?? (json["message"] as? String) ?? ""
-        return (false, msg.isEmpty ? "\(code)" : "\(code) \(msg)")
+    static func zzcSign(_ payloadText: String) -> String {
+        let part1Indexes = [23, 14, 6, 36, 16, 40, 7, 19]
+        let part2Indexes = [16, 1, 32, 12, 19, 27, 8, 5]
+        let scrambleValues: [UInt8] = [
+            89, 39, 179, 150, 218, 82, 58, 252, 177, 52,
+            186, 123, 120, 64, 242, 133, 143, 161, 121, 179
+        ]
+        let digest = Insecure.SHA1.hash(data: Data(payloadText.utf8))
+        let digestBytes = Array(digest)
+        let sha1Chars = Array(digest.map { String(format: "%02X", $0) }.joined())
+        let part1 = part1Indexes.compactMap { $0 < sha1Chars.count ? String(sha1Chars[$0]) : nil }.joined()
+        let part2 = part2Indexes.compactMap { $0 < sha1Chars.count ? String(sha1Chars[$0]) : nil }.joined()
+        let xored = Data(zip(scrambleValues, digestBytes).map { $0 ^ $1 })
+        let b64 = xored.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "")
+            .replacingOccurrences(of: "/", with: "")
+            .replacingOccurrences(of: "=", with: "")
+        return ("zzc" + part1 + b64 + part2).lowercased()
     }
 
     // MARK: - HTTP Helpers
     private func fetchData(url: URL, method: String = "GET", body: Data? = nil, cookie: String? = nil) async -> Data? {
-        var req = URLRequest(url: url, timeoutInterval: 8)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        req.httpShouldHandleCookies = false
         req.httpMethod = method
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")

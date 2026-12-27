@@ -3,12 +3,13 @@ import AppKit
 import simd
 
 enum VisualizerStyle: String, Codable, CaseIterable, Identifiable {
-    case bars, radial, wave, galaxy, terrain, ferrofluid, arc, cymatics, flowfield, curtain, vortex, off
+    case bars, radial, djRing, wave, galaxy, terrain, ferrofluid, arc, cymatics, flowfield, curtain, vortex, off
     var id: String { rawValue }
     var label: String {
         switch self {
         case .bars: return "镜面柱状"
         case .radial: return "双环星环"
+        case .djRing: return "霓虹圆环"
         case .wave: return "流体声波"
         case .galaxy: return "星系粒子"
         case .terrain: return "声波山脉"
