@@ -553,12 +553,26 @@ private struct VisualTabView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.78))
                 )) {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 3), spacing: 5) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
                         ForEach(VisualizerStyle.allCases) { style in
                             selectChip(style.label, active: store.config.style == style) {
                                 store.config.style = style
                             }
                         }
+                    }
+                    if store.config.style == .subwoofer {
+                        HStack(spacing: 5) {
+                            Text("襟翼")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .padding(.trailing, 2)
+                            ForEach(SubwooferWingMode.allCases) { wm in
+                                selectChip(wm.label, active: store.config.subwooferWingMode == wm, compact: true) {
+                                    store.config.subwooferWingMode = wm
+                                }
+                            }
+                        }
+                        .padding(.top, 3)
                     }
                 }
 
@@ -656,6 +670,8 @@ private struct VisualTabView: View {
             RadialGradient(colors: [.white, Color(red: 0.13, green: 0.96, blue: 0.9), Color(red: 0.49, green: 0.13, blue: 0.8), Color(red: 0.04, green: 0.05, blue: 0.12)], center: .center, startRadius: 1, endRadius: 30)
         case .meshTunnel:
             RadialGradient(colors: [.black, Color(red: 0.08, green: 0.92, blue: 1.0), Color(red: 0.12, green: 0.34, blue: 0.92), Color(red: 0.01, green: 0.02, blue: 0.06)], center: .center, startRadius: 3, endRadius: 28)
+        case .bokeh:
+            RadialGradient(colors: [Color(red: 0.12, green: 0.88, blue: 0.62), Color(red: 0.03, green: 0.42, blue: 0.56), Color(red: 0.01, green: 0.03, blue: 0.03)], center: .center, startRadius: 2, endRadius: 32)
         case .transparent:
             LinearGradient(colors: [Color.white.opacity(0.16), Color.white.opacity(0.05)], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
@@ -734,14 +750,12 @@ private struct VisualTabView: View {
 
     private func applySurprise() {
         let combos: [(WallpaperPreset, VisualizerStyle, ColorTheme, LyricStyle)] = [
-            (.blackhole, .ferrofluid, .sunset, .particle),
-            (.aurora, .terrain, .cyber, .cinema),
-            (.tunnel, .arc, .cyber, .neon),
-            (.alpine, .flowfield, .cyber, .particle),
+            (.blackhole, .subwoofer, .emerald, .neon),
+            (.aurora, .bars, .cyber, .cinema),
+            (.alpine, .subwoofer, .cyber, .particle),
             (.meshTunnel, .bars, .cyber, .particle),
-            (.tunnel, .vortex, .cyber, .meteor),
-            (.prism, .curtain, .ice, .wavetext),
-            (.alpine, .cymatics, .emerald, .particle),
+            (.prism, .bars, .ice, .wavetext),
+            (.alpine, .radial, .emerald, .particle),
         ]
         let c = combos[surpriseIdx % combos.count]
         surpriseIdx += 1

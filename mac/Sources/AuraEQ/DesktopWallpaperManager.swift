@@ -15,6 +15,7 @@ final class DesktopWallpaperManager {
     private final class DisplayRig {
         let liveContainer: NSView
         let metalView: MetalWallpaperView
+        let subwooferWebView: SubwooferWebView
         let overlayView: VisualizerOverlayView
         var shells: [NSWindow] = []
         weak var activeShell: NSWindow?
@@ -30,14 +31,20 @@ final class DesktopWallpaperManager {
             let metal = MetalWallpaperView(frame: container.bounds)
             metal.autoresizingMask = [.width, .height]
 
+            let subWeb = SubwooferWebView(frame: container.bounds)
+            subWeb.autoresizingMask = [.width, .height]
+            subWeb.isHidden = (ConfigStore.shared.config.style != .subwoofer)
+
             let overlay = VisualizerOverlayView(frame: container.bounds)
             overlay.autoresizingMask = [.width, .height]
 
             container.addSubview(metal)
+            container.addSubview(subWeb)
             container.addSubview(overlay)
 
             self.liveContainer = container
             self.metalView = metal
+            self.subwooferWebView = subWeb
             self.overlayView = overlay
         }
     }
@@ -454,6 +461,7 @@ final class DesktopWallpaperManager {
         let snap = AudioTapEngine.shared.sampleFrame(sensitivity: Float(cfg.sensitivity), dt: dt)
         for rig in rigs where !rig.metalView.isPaused {
             rig.metalView.currentSnapshot = snap
+            rig.subwooferWebView.update(snapshot: snap, cfg: cfg, now: now)
             rig.overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
         }
     }

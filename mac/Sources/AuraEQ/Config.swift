@@ -3,39 +3,42 @@ import AppKit
 import simd
 
 enum VisualizerStyle: String, Codable, CaseIterable, Identifiable {
-    case bars, radial, djRing, wave, galaxy, terrain, ferrofluid, arc, cymatics, flowfield, curtain, vortex, off
+    case bars, radial, subwoofer, off
     var id: String { rawValue }
     var label: String {
         switch self {
         case .bars: return "镜面柱状"
         case .radial: return "双环星环"
-        case .djRing: return "霓虹圆环"
-        case .wave: return "流体声波"
-        case .galaxy: return "星系粒子"
-        case .terrain: return "声波山脉"
-        case .ferrofluid: return "磁流体"
-        case .arc: return "高压电弧"
-        case .cymatics: return "声学共振"
-        case .flowfield: return "流体场线"
-        case .curtain: return "流光丝幕"
-        case .vortex: return "回声光环"
+        case .subwoofer: return "低音音环"
         case .off: return "关闭"
         }
     }
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         switch raw {
-        case "mirror": self = .terrain
-        case "orbit": self = .ferrofluid
-        case "kaleido", "helix", "oscilloscope": self = .flowfield
-        case "aurora", "meshTunnel": self = .bars
+        case "orbit", "ferrofluid", "vortex", "djRing", "galaxy", "cymatics": self = .radial
         default: self = VisualizerStyle(rawValue: raw) ?? .bars
         }
     }
 }
 
+enum SubwooferWingMode: String, Codable, CaseIterable, Identifiable {
+    case classic, bounce
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .classic: return "经典光翼"
+        case .bounce: return "弹跳光翼"
+        }
+    }
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SubwooferWingMode(rawValue: raw) ?? .classic
+    }
+}
+
 enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
-    case alpine, amber, aurora, blackhole, prism, tunnel, meshTunnel, transparent
+    case alpine, amber, aurora, blackhole, prism, tunnel, meshTunnel, bokeh, transparent
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -46,6 +49,7 @@ enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
         case .prism: return "棱镜"
         case .tunnel: return "隧道"
         case .meshTunnel: return "网格虫洞"
+        case .bokeh: return "星芒散焦"
         case .transparent: return "透明"
         }
     }
@@ -58,6 +62,7 @@ enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
         case .prism: return 4
         case .tunnel: return 5
         case .meshTunnel: return 6
+        case .bokeh: return 7
         case .transparent: return -1
         }
     }
@@ -126,6 +131,8 @@ struct PaletteColors {
                 return PaletteColors(c1: hex(0x22F5E6), c2: hex(0xA855F7), c3: hex(0xFF3D8B))
             case .meshTunnel:
                 return PaletteColors(c1: hex(0x22F5FF), c2: hex(0x2563EB), c3: hex(0x818CF8))
+            case .bokeh:
+                return PaletteColors(c1: hex(0x20FF8E), c2: hex(0x22B4FF), c3: hex(0x3B82F6))
             default:
                 return PaletteColors(c1: hex(0x36F1FF), c2: hex(0x8B7DFF), c3: hex(0xFF4D9E))
             }
@@ -145,6 +152,7 @@ struct PaletteColors {
 struct AuraConfig: Codable, Equatable {
     var enabled: Bool = true
     var style: VisualizerStyle = .bars
+    var subwooferWingMode: SubwooferWingMode = .classic
     var wallpaperPreset: WallpaperPreset = .alpine
     var colorTheme: ColorTheme = .auto
     var lyricStyle: LyricStyle = .particle
@@ -153,6 +161,23 @@ struct AuraConfig: Codable, Equatable {
     var bassGlow: Double = 0.80
     var showLyrics: Bool = true
     var qqCookie: String = ""
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        style = try c.decodeIfPresent(VisualizerStyle.self, forKey: .style) ?? .bars
+        subwooferWingMode = try c.decodeIfPresent(SubwooferWingMode.self, forKey: .subwooferWingMode) ?? .classic
+        wallpaperPreset = try c.decodeIfPresent(WallpaperPreset.self, forKey: .wallpaperPreset) ?? .alpine
+        colorTheme = try c.decodeIfPresent(ColorTheme.self, forKey: .colorTheme) ?? .auto
+        lyricStyle = try c.decodeIfPresent(LyricStyle.self, forKey: .lyricStyle) ?? .particle
+        opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.92
+        sensitivity = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 1.35
+        bassGlow = try c.decodeIfPresent(Double.self, forKey: .bassGlow) ?? 0.80
+        showLyrics = try c.decodeIfPresent(Bool.self, forKey: .showLyrics) ?? true
+        qqCookie = try c.decodeIfPresent(String.self, forKey: .qqCookie) ?? ""
+    }
 }
 
 final class ConfigStore: ObservableObject {

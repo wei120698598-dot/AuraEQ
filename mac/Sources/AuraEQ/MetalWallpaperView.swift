@@ -546,6 +546,134 @@ fragment float4 mesh_fragment(MeshVertexOut in [[stage_in]]) {
     return in.color;
 }
 
+static float swHash(float n) {
+    return fract(sin(n) * 43758.5453123);
+}
+
+// Helper: HSL -> RGB in [0,1]
+static float3 swHsl2Rgb(float hDeg, float s, float l) {
+    float h = fract(hDeg / 360.0);
+    float c = (1.0 - abs(2.0 * l - 1.0)) * s;
+    float x = c * (1.0 - abs(fmod(h * 6.0, 2.0) - 1.0));
+    float m = l - c * 0.5;
+    float3 rgb;
+    float h6 = h * 6.0;
+    if (h6 < 1.0) rgb = float3(c, x, 0.0);
+    else if (h6 < 2.0) rgb = float3(x, c, 0.0);
+    else if (h6 < 3.0) rgb = float3(0.0, c, x);
+    else if (h6 < 4.0) rgb = float3(0.0, x, c);
+    else if (h6 < 5.0) rgb = float3(x, 0.0, c);
+    else rgb = float3(c, 0.0, x);
+    return rgb + m;
+}
+
+// Mode 7: 星芒散焦 — Deep atmospheric obsidian + tri-tone drifting bokeh orbs + halo diamond cross-stars
+float3 renderBokeh(float2 uv, constant Uniforms& u) {
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+    float t = u.time;
+    float bass = clamp(u.bass, 0.0, 1.5);
+    float g = max(0.3, u.glow);
+
+    // Subtle parallax from cursor
+    float2 mOff = (u.mouse - 0.5) * float2(aspect, 1.0) * 0.06;
+    float2 pc = p - mOff * 0.4;
+
+    // 1. Theme-matched atmospheric obsidian radial vignette (auto = smooth cycle matching v9!)
+    int themeId = int(u.pad.x + 0.5);
+    float cycHue = fmod(148.0 + t * 26.0, 360.0);
+    float3 cA = swHsl2Rgb(cycHue, 0.96, 0.56);
+    float3 cB = swHsl2Rgb(fmod(cycHue + 62.0, 360.0), 0.96, 0.56);
+    float3 cC = swHsl2Rgb(fmod(cycHue + 28.0, 360.0), 0.90, 0.46);
+    float3 bgBase = swHsl2Rgb(cycHue, 0.58, 0.03);
+    if (themeId == 1) { // cyber
+        cA = float3(0.21, 0.95, 1.00);
+        cB = float3(0.55, 0.49, 1.00);
+        cC = float3(1.00, 0.30, 0.62);
+        bgBase = float3(0.012, 0.012, 0.032);
+    } else if (themeId == 2) { // sunset
+        cA = float3(1.00, 0.82, 0.40);
+        cB = float3(1.00, 0.48, 0.33);
+        cC = float3(0.97, 0.15, 0.52);
+        bgBase = float3(0.028, 0.012, 0.016);
+    } else if (themeId == 3) { // emerald
+        cA = float3(0.20, 0.96, 0.77);
+        cB = float3(0.02, 0.71, 0.83);
+        cC = float3(0.23, 0.51, 0.96);
+        bgBase = float3(0.008, 0.026, 0.022);
+    } else if (themeId == 4) { // ice
+        cA = float3(0.94, 0.98, 1.00);
+        cB = float3(0.49, 0.83, 0.99);
+        cC = float3(0.51, 0.55, 0.97);
+        bgBase = float3(0.014, 0.020, 0.034);
+    }
+    float dist = length(pc);
+    float3 col = bgBase;
+    col += cA * exp(-dist * dist * 2.2) * (0.14 + bass * 0.16) * g;
+    col += cB * exp(-dist * dist * 1.1) * (0.07 + bass * 0.08) * g;
+    col *= smoothstep(1.35, 0.18, dist * 0.95);
+
+    // 2. 16 drifting tri-tone soft Gaussian bokeh orbs
+    for (int i = 0; i < 16; i++) {
+        float fi = float(i);
+        float rx = swHash(fi * 17.13 + 1.1);
+        float ry = swHash(fi * 29.37 + 2.3);
+        float rr = 0.055 + swHash(fi * 43.91 + 3.7) * 0.13;
+        float vx = (swHash(fi * 11.73 + 4.9) - 0.5) * 0.022;
+        float vy = (swHash(fi * 19.29 + 5.1) - 0.5) * 0.018;
+        float ph = swHash(fi * 31.17 + 6.3) * 6.28318;
+        float al = 0.09 + swHash(fi * 53.41 + 7.7) * 0.16;
+
+        float2 bPos = fract(float2(rx + vx * t, ry + vy * t));
+        float2 bp = float2((bPos.x - 0.5) * aspect, bPos.y - 0.5) - mOff * (0.35 + 0.15 * float(i % 3));
+        float br = rr * (0.94 + bass * 0.22);
+        float d = length(p - bp) / max(0.001, br);
+        float falloff = exp(-d * d * 2.8) * (1.0 - smoothstep(0.9, 1.35, d));
+        float pulse = 0.72 + 0.28 * sin(t * 0.95 + ph);
+        int slot = i % 3;
+        float3 bCol = (slot == 0) ? cA : ((slot == 1) ? cB : cC);
+        col += bCol * falloff * al * pulse * (0.82 + bass * 0.52) * g;
+    }
+
+    // 3. 48 drifting twinkling diamond flare stars + ambient pinpoint motes
+    for (int i = 0; i < 48; i++) {
+        float fi = float(i) + 100.0;
+        float sx = swHash(fi * 13.31 + 1.7);
+        float sy = swHash(fi * 23.77 + 2.9);
+        float vx = (swHash(fi * 7.19 + 4.1) - 0.5) * 0.008;
+        float vy = (swHash(fi * 9.83 + 5.3) - 0.5) * 0.006;
+        float ph = swHash(fi * 37.13 + 6.7) * 6.28318;
+        float spd = 1.2 + swHash(fi * 41.29 + 7.1) * 2.4;
+        bool isCross = swHash(fi * 61.73 + 8.3) < 0.34;
+
+        float2 sPos = fract(float2(sx + vx * t, sy + vy * t));
+        float2 sp = float2((sPos.x - 0.5) * aspect, sPos.y - 0.5) - mOff * 0.65;
+        float2 delta = p - sp;
+        float tw = 0.26 + 0.74 * (0.5 + 0.5 * sin(t * spd + ph));
+
+        if (isCross) {
+            float sz = (0.011 + swHash(fi * 27.41 + 9.2) * 0.017) * (0.86 + bass * 0.16);
+            float d = length(delta);
+            // Soft radial twinkle halo
+            float3 tint = (i % 2 == 0) ? cA : cB;
+            float halo = exp(-d * d / max(1e-6, (sz * 0.55) * (sz * 0.55))) * 0.52;
+            col += (float3(1.0) * halo * 0.65 + tint * halo * 0.45) * tw * g;
+            // Delicate 4-point diamond flare spikes
+            float ax = abs(delta.x);
+            float ay = abs(delta.y);
+            float spikeH = exp(-ay / max(1e-5, sz * 0.065)) * max(0.0, 1.0 - ax / sz);
+            float spikeV = exp(-ax / max(1e-5, sz * 0.065)) * max(0.0, 1.0 - ay / sz);
+            float flare = pow(max(spikeH, spikeV), 1.4) * 0.92;
+            col += float3(1.0) * flare * tw * g;
+        } else {
+            float r = 0.0022 + swHash(fi * 19.67 + 9.9) * 0.0028;
+            float d = length(delta) / r;
+            col += float3(0.92, 0.98, 1.0) * exp(-d * d * 2.2) * 0.58 * tw * g;
+        }
+    }
+    return col;
+}
+
 fragment float4 aura_fragment(VertexOut in [[stage_in]],
                               constant Uniforms& u [[buffer(0)]],
                               texture2d<float> waterTex [[texture(0)]]) {
@@ -559,7 +687,8 @@ fragment float4 aura_fragment(VertexOut in [[stage_in]],
     else if (u.mode == 3) color = renderBlackhole(in.uv, u);
     else if (u.mode == 4) color = renderPrism(in.uv, u);
     else if (u.mode == 5) color = renderTunnel(in.uv, u);
-    else color = renderMeshTunnelBg(in.uv, u);
+    else if (u.mode == 6) color = renderMeshTunnelBg(in.uv, u);
+    else color = renderBokeh(in.uv, u);
 
     color = color / (1.0 + color * 0.35);
     return float4(color, 1.0);
@@ -840,6 +969,15 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
         // Step 2: Render full-resolution 5K Metal wallpaper
         guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
+        let themeId: Float
+        switch cfg.colorTheme {
+        case .cyber: themeId = 1
+        case .sunset: themeId = 2
+        case .emerald: themeId = 3
+        case .ice: themeId = 4
+        case .auto: themeId = 0
+        }
+
         var uniforms = ShaderUniforms(
             resolution: SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)),
             mouse: smoothMouse,
@@ -851,7 +989,8 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             treble: currentSnapshot.treble,
             beat: currentSnapshot.beat,
             glow: Float(cfg.bassGlow),
-            mode: cfg.wallpaperPreset.shaderIndex
+            mode: cfg.wallpaperPreset.shaderIndex,
+            pad: SIMD2<Float>(themeId, 0)
         )
 
         encoder.setRenderPipelineState(pipeline)

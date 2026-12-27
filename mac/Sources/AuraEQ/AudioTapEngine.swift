@@ -20,8 +20,8 @@ final class AudioTapEngine: ObservableObject {
 
     @Published private(set) var statusText: String = "正在连接系统音频…"
 
-    private let fftSize = 1024
-    private let halfFFT = 512
+    private let fftSize = 2048
+    private let halfFFT = 1024
     private let bandCount = 64
 
     private var ringBuffer: [Float]
@@ -34,6 +34,9 @@ final class AudioTapEngine: ObservableObject {
     private var smoothed: [Float]
 
     private var bassAvg: Float = 0.08
+    private var kickAvg: Float = 0.08
+    private var fluxAvg: Float = 0.02
+    private var prevKickEnergy: Float = 0.0
     private var beatPulse: Float = 0
     private var lastBeatAt: CFTimeInterval = 0
     private var lastAudioAt: CFTimeInterval = 0
@@ -46,20 +49,20 @@ final class AudioTapEngine: ObservableObject {
     private var isRunning = false
 
     private init() {
-        self.ringBuffer = [Float](repeating: 0, count: 1024)
+        self.ringBuffer = [Float](repeating: 0, count: 2048)
         self.smoothed = [Float](repeating: 0, count: 64)
 
-        var win = [Float](repeating: 0, count: 1024)
-        vDSP_hann_window(&win, vDSP_Length(1024), Int32(vDSP_HANN_NORM))
+        var win = [Float](repeating: 0, count: 2048)
+        vDSP_hann_window(&win, vDSP_Length(2048), Int32(vDSP_HANN_NORM))
         self.window = win
-        self.fftSetup = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(1024), .FORWARD)
+        self.fftSetup = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(2048), .FORWARD)
 
         var edges = [Int]()
         edges.reserveCapacity(65)
         for i in 0...64 {
             let t = Double(i) / 64.0
-            let bin = Int(round(1.0 * pow(Double(511) / 1.0, t)))
-            edges.append(max(1, min(511, bin)))
+            let bin = Int(round(1.0 * pow(Double(1023) / 1.0, t)))
+            edges.append(max(1, min(1023, bin)))
         }
         self.bandEdges = edges
     }
@@ -157,10 +160,19 @@ final class AudioTapEngine: ObservableObject {
         ringLock.lock()
         var idx = writeIndex
         var i = 0
-        while i < count {
-            ringBuffer[idx] = ptr[i * stride]
-            idx = (idx + 1) & 1023
-            i += 1
+        if stride >= 2 {
+            while i < count {
+                let base = i * stride
+                ringBuffer[idx] = (ptr[base] + ptr[base + 1]) * 0.5
+                idx = (idx + 1) & 2047
+                i += 1
+            }
+        } else {
+            while i < count {
+                ringBuffer[idx] = ptr[i * stride]
+                idx = (idx + 1) & 2047
+                i += 1
+            }
         }
         writeIndex = idx
         ringLock.unlock()
@@ -234,18 +246,49 @@ final class AudioTapEngine: ObservableObject {
         let fadeRate: Float = targetFade > activeFade ? 10.0 : 1.6
         activeFade += (targetFade - activeFade) * min(1.0, dt * fadeRate)
 
-        let bass = bassSum / 11.0
+        // Dedicated unclipped sub-bass / kick band (~23Hz - 160Hz, bins 1..7 in 2048-pt FFT)
+        // Avoids sensitivity saturation so beat detection works reliably at any sensitivity setting.
+        var kickPeak: Float = 0
+        var kickSumSq: Float = 0
+        for k in 1...min(7, halfFFT - 1) {
+            let m = mags[k] * normFactor
+            if m > kickPeak { kickPeak = m }
+            kickSumSq += m * m
+        }
+        let kickRms = sqrt(kickSumSq / 7.0)
+        let kickBlend = kickPeak * 0.55 + kickRms * 0.45
+        let kickDb = 20.0 * log10(max(kickBlend, 1e-6))
+        let kickEnergy = max(0.0, (kickDb + 66.0) / 42.0)
+
+        let kickFlux = max(0.0, kickEnergy - prevKickEnergy)
+        prevKickEnergy = kickEnergy
+
+        let safeDt = max(0.001, min(0.05, dt))
+        let avgAlpha = 1.0 - exp(-safeDt / 0.45)
+        let fluxAlpha = 1.0 - exp(-safeDt / 0.35)
+        kickAvg += (kickEnergy - kickAvg) * avgAlpha
+        fluxAvg += (kickFlux - fluxAvg) * fluxAlpha
+
+        // Soft-knee bass envelope preserves headroom even when sensitivity is high
+        let scaledBass = kickEnergy * (0.45 + 0.35 * sensitivity)
+        let softBass = scaledBass / (1.0 + 0.35 * scaledBass)
+        let rawBandBass = bassSum / 11.0
+        let bass = min(1.0, softBass * 0.72 + rawBandBass * 0.28)
         let mid = midSum / 27.0
         let treble = trebleSum / 26.0
 
-        bassAvg = bassAvg * 0.92 + bass * 0.08
+        bassAvg += (bass - bassAvg) * avgAlpha
+
+        let minFloor = max(0.10, 0.20 / max(0.7, min(2.5, sensitivity)))
         var triggered = false
-        if bass > 0.24 && bass > bassAvg * 1.30 && (now - lastBeatAt) > 0.21 {
+        if kickEnergy > minFloor &&
+            (kickEnergy > kickAvg * 1.18 || kickFlux > max(0.04, fluxAvg * 1.75)) &&
+            (now - lastBeatAt) > 0.18 {
             lastBeatAt = now
             beatPulse = 1.0
             triggered = true
         } else {
-            beatPulse = max(0, beatPulse - dt * 3.8)
+            beatPulse = max(0, beatPulse - safeDt * 3.4)
         }
 
         snap.bass = bass * activeFade

@@ -21,16 +21,6 @@ private struct Shockwave {
     var color: NSColor
 }
 
-private struct GalaxyNode {
-    var angle: CGFloat
-    var radius: CGFloat
-    var speed: CGFloat
-    var tilt: CGFloat
-    var size: CGFloat
-    var band: Int
-    var colorIdx: Int
-}
-
 private struct LyricParticle {
     var x: CGFloat
     var y: CGFloat
@@ -68,25 +58,12 @@ private struct ShootingStar {
     var color: NSColor
 }
 
-private struct FerroDroplet {
-    var angle: CGFloat
-    var dist: CGFloat
-    var vDist: CGFloat
-    var vAngle: CGFloat
-    var radius: CGFloat
-    var life: CGFloat
-    var colorIdx: Int
-}
-
-private struct FlowParticle {
+private struct SubwooferStar {
     var x: CGFloat
     var y: CGFloat
-    var trail: [CGPoint]
-    var age: CGFloat
-    var maxAge: CGFloat
+    var size: CGFloat
+    var phase: CGFloat
     var speed: CGFloat
-    var band: Int
-    var colorIdx: Int
 }
 
 /// Pure native Retina CoreGraphics overlay rendering visualizers + 7 lyric engines at 60fps.
@@ -98,23 +75,9 @@ final class VisualizerOverlayView: NSView {
 
     private var sparks: [Spark] = []
     private var shockwaves: [Shockwave] = []
-    private var galaxy: [GalaxyNode] = []
     private var lyricParticles: [LyricParticle] = []
     private var ambientMotes: [AmbientMote] = []
     private var shootingStars: [ShootingStar] = []
-    private var terrainHistory: [[CGFloat]] = []
-    private var terrainAccum: CGFloat = 0
-    private var ferroDroplets: [FerroDroplet] = []
-    private var arcSeed: UInt64 = 0x5A17_9C3D
-    private var arcTimer: CGFloat = 0
-    private var cymaticModeTimer: CGFloat = 0
-    private var cymaticN: CGFloat = 5
-    private var cymaticM: CGFloat = 3
-    private var cymaticTargetN: CGFloat = 5
-    private var cymaticTargetM: CGFloat = 3
-    private var flowParticles: [FlowParticle] = []
-    private var vortexHistory: [[CGFloat]] = []
-    private var vortexAccum: CGFloat = 0
     private var energyAvg: Float = 0.22
     private var lastMeteorAt: CFTimeInterval = 0
     private var nextAmbientMeteorAt: CFTimeInterval = 0
@@ -123,6 +86,20 @@ final class VisualizerOverlayView: NSView {
     private var currentTime: CFTimeInterval = 0
     private var lastDt: CGFloat = 1.0 / 60.0
     private var coreAngle: CGFloat = 0
+
+    // Subwoofer Ring (exact v9: v3 shell + v6 double-layer liquid ripple; bg lives in Metal shader `bokeh`)
+    private let swHalfBins = 64
+    private var swRipple = [CGFloat](repeating: 0, count: 64)
+    private var swEcho = [CGFloat](repeating: 0, count: 64)
+    private var swBassSmooth: CGFloat = 0
+    private var swBurst: CGFloat = 0.35
+    private var swBurstVel: CGFloat = 0
+    private var swElev: CGFloat = 0.38
+    private var swTargetElev: CGFloat = 0.38
+    private var swBeatIdx: Int = 0
+    private var swRotAngle: CGFloat = 0
+    private var swInnerStars: [SubwooferStar] = []
+    private let swElevChoreo: [CGFloat] = [0.58, 0.0, -0.48, 0.24, -0.18, 0.42, -0.56, 0.06]
 
     // Lyric state
     private var lyricText = ""
@@ -143,17 +120,8 @@ final class VisualizerOverlayView: NSView {
         layer?.isOpaque = false
         // Keep full native Retina sharpness while forcing 8-bit RGBA8Uint (avoids 16-bit RGhA HDR bloat)
         layer?.contentsFormat = .RGBA8Uint
-        for i in 0..<140 {
-            galaxy.append(GalaxyNode(
-                angle: CGFloat.random(in: 0..<(CGFloat.pi * 2)),
-                radius: 0.08 + pow(CGFloat.random(in: 0...1), 0.72) * 0.42,
-                speed: CGFloat.random(in: 0.14...0.52) * (Double.random(in: 0...1) < 0.85 ? 1 : -1),
-                tilt: CGFloat.random(in: 0.42...0.78),
-                size: CGFloat.random(in: 1.4...3.6),
-                band: Int.random(in: 0..<64),
-                colorIdx: i % 3
-            ))
-        }
+        layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        initSubwooferAtmosphere()
     }
 
     required init?(coder: NSCoder) {
@@ -221,7 +189,7 @@ final class VisualizerOverlayView: NSView {
         let pal = PaletteColors.resolve(preset: cfg.wallpaperPreset, theme: cfg.colorTheme)
 
         if cfg.style != .off && snapshot.beatTriggered && cfg.bassGlow > 0.05 && snapshot.activeFade > 0.1 {
-            let centered = (cfg.style == .radial || cfg.style == .galaxy || cfg.style == .ferrofluid || cfg.style == .cymatics || cfg.style == .vortex)
+            let centered = (cfg.style == .radial || cfg.style == .subwoofer)
             shockwaves.append(Shockwave(
                 x: w * 0.5,
                 y: centered ? h * 0.5 : h * 0.56,
@@ -233,39 +201,16 @@ final class VisualizerOverlayView: NSView {
             if shockwaves.count > 6 { shockwaves.removeFirst() }
         }
 
-        // Advance style-specific state
-        if cfg.style == .terrain {
-            updateTerrainHistory(dt: CGFloat(dt))
-        } else if cfg.style == .ferrofluid {
-            updateFerroDroplets(dt: CGFloat(dt), snapshot: snapshot, cfg: cfg)
-        } else if cfg.style == .arc {
-            arcTimer += CGFloat(dt)
-            if arcTimer >= 0.036 || snapshot.beatTriggered {
-                arcTimer = 0
-                arcSeed = arcSeed &* 6364136223846793005 &+ 1442695040888963407
-            }
-        } else if cfg.style == .cymatics {
-            cymaticModeTimer += CGFloat(dt)
-            if cymaticModeTimer > 4.2 || (snapshot.beatTriggered && cymaticModeTimer > 1.6) {
-                cymaticModeTimer = 0
-                let modes: [(CGFloat, CGFloat)] = [(3, 5), (4, 6), (5, 7), (3, 7), (4, 8), (6, 9), (2, 5)]
-                let pick = modes[Int.random(in: 0..<modes.count)]
-                cymaticTargetM = pick.0
-                cymaticTargetN = pick.1
-            }
-            cymaticM += (cymaticTargetM - cymaticM) * min(1, CGFloat(dt) * 1.4)
-            cymaticN += (cymaticTargetN - cymaticN) * min(1, CGFloat(dt) * 1.4)
-        } else if cfg.style == .flowfield {
-            updateFlowField(dt: CGFloat(dt), w: w, h: h, snapshot: snapshot, cfg: cfg)
-        } else if cfg.style == .vortex {
-            updateVortexHistory(dt: CGFloat(dt))
+        if cfg.style == .subwoofer {
+            updateSubwooferState(dt: CGFloat(dt), snapshot: snapshot, cfg: cfg)
         }
 
         // Smoothly fade lyrics out when built-in player pauses, and back in on resume
         let targetFade: CGFloat = lyricsActive ? 1.0 : 0.0
         lyricFade += (targetFade - lyricFade) * min(1.0, CGFloat(dt) * 6.5)
 
-        let hasVisualizer = (cfg.style != .off && snapshot.activeFade > 0.01)
+        // Subwoofer style is rendered by SubwooferWebView (exact HTML5 Canvas v9); skip CoreGraphics visualizer pass
+        let hasVisualizer = (cfg.style != .off && cfg.style != .subwoofer && snapshot.activeFade > 0.01)
         let hasLyrics = (cfg.showLyrics && lyricFade > 0.01 && (!lyricText.isEmpty || !lyricParticles.isEmpty))
         let hasNebulaStars = (cfg.wallpaperPreset == .alpine)
 
@@ -315,8 +260,8 @@ final class VisualizerOverlayView: NSView {
             drawShootingStars(ctx)
         }
 
-        // Draw visualizer when audio is active and visualizer is not turned off
-        if cfg.style != .off && snap.activeFade > 0.01 {
+        // Draw visualizer when audio is active and visualizer is handled by CoreGraphics
+        if cfg.style != .off && cfg.style != .subwoofer && snap.activeFade > 0.01 {
             ctx.saveGState()
             ctx.setAlpha(CGFloat(cfg.opacity) * CGFloat(snap.activeFade))
             drawShockwaves(ctx, glow: CGFloat(cfg.bassGlow))
@@ -326,26 +271,8 @@ final class VisualizerOverlayView: NSView {
                 drawBars(ctx, w: w, h: h, cfg: cfg, pal: pal)
             case .radial:
                 drawRadial(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .djRing:
-                drawDJRing(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .wave:
-                drawWave(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .galaxy:
-                drawGalaxy(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .terrain:
-                drawTerrain(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .ferrofluid:
-                drawFerrofluid(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .arc:
-                drawArc(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .cymatics:
-                drawCymatics(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .flowfield:
-                drawFlowField(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .curtain:
-                drawCurtain(ctx, w: w, h: h, cfg: cfg, pal: pal)
-            case .vortex:
-                drawVortex(ctx, w: w, h: h, cfg: cfg, pal: pal)
+            case .subwoofer:
+                drawSubwoofer(ctx, w: w, h: h, cfg: cfg, pal: pal)
             case .off:
                 break
             }
@@ -702,1066 +629,410 @@ final class VisualizerOverlayView: NSView {
         ctx.restoreGState()
     }
 
-    private func drawDJRing(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let cx = w * 0.5
-        let cy = h * 0.5
-        let minDim = min(w, h)
-        let beat = CGFloat(snap.beat)
-        let bass = CGFloat(snap.bass)
-        let glowBoost = CGFloat(cfg.bassGlow)
-        let pulse = 1.0 + beat * 0.08 * glowBoost + bass * 0.05
-
-        let mainR = minDim * 0.25 * pulse
-        coreAngle += lastDt * (0.28 + bass * 0.5)
-
-        ctx.saveGState()
-
-        // 1. Multi-layer neon concentric rings (magenta -> electric blue -> cyan)
-        let space = CGColorSpaceCreateDeviceRGB()
-        let neonColors: [CGColor] = [
-            NSColor(srgbRed: 1.0, green: 0.15, blue: 0.85, alpha: 0.85).cgColor,
-            NSColor(srgbRed: 0.35, green: 0.30, blue: 1.0, alpha: 0.78).cgColor,
-            NSColor(srgbRed: 0.0, green: 0.92, blue: 1.0, alpha: 0.80).cgColor
-        ]
-        if let grad = CGGradient(colorsSpace: space, colors: neonColors as CFArray, locations: [0.0, 0.52, 1.0]) {
-            let outerR = mainR * 1.62
-            ctx.saveGState()
-            ctx.addEllipse(in: CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2))
-            ctx.clip()
-            ctx.drawLinearGradient(
-                grad,
-                start: CGPoint(x: cx, y: cy + outerR),
-                end: CGPoint(x: cx, y: cy - outerR),
-                options: []
-            )
-            ctx.restoreGState()
+    // MARK: - 低音音环 (exact v9: v3 外环/黑环/光翼/内环 + v6 双层有机涟漪；背景已拆到 Metal 着色器 `bokeh`)
+    private func initSubwooferAtmosphere() {
+        var seed: UInt64 = 1337
+        func nextUnit() -> CGFloat {
+            seed = seed &* 1664525 &+ 1013904223
+            return CGFloat((seed >> 16) & 0xFFFF) / 65535.0
         }
-
-        // Dark concentric separator rings for the DJ tunnel look
-        let darkRadii: [(scale: CGFloat, lineW: CGFloat)] = [
-            (1.48, minDim * 0.055),
-            (1.25, minDim * 0.048),
-            (1.03, minDim * 0.022)
-        ]
-        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.92).cgColor)
-        for ring in darkRadii {
-            let rr = mainR * ring.scale
-            ctx.setLineWidth(ring.lineW)
-            ctx.strokeEllipse(in: CGRect(x: cx - rr, y: cy - rr, width: rr * 2, height: rr * 2))
+        swInnerStars.removeAll(keepingCapacity: true)
+        for _ in 0..<12 {
+            swInnerStars.append(SubwooferStar(
+                x: nextUnit(),
+                y: nextUnit(),
+                size: 4.5 + nextUnit() * 7.0,
+                phase: nextUnit() * .pi * 2,
+                speed: 1.4 + nextUnit() * 2.4
+            ))
         }
-
-        // Inner dark core disc
-        let innerR = mainR * 0.98
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.72).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
-
-        // Crisp magenta/cyan rim outline
-        ctx.setStrokeColor(NSColor(srgbRed: 1.0, green: 0.35, blue: 0.95, alpha: 0.9).cgColor)
-        ctx.setLineWidth(max(2.0, minDim * 0.004))
-        ctx.strokeEllipse(in: CGRect(x: cx - mainR, y: cy - mainR, width: mainR * 2, height: mainR * 2))
-
-        // 2. Inner symmetrical white dot-matrix radial spectrum
-        let dotCount = 72
-        let half = dotCount / 2
-        let maxDots = 7
-        let dotR = max(2.2, minDim * 0.0045)
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-        for i in 0..<dotCount {
-            let angle = CGFloat(i) / CGFloat(dotCount) * .pi * 2 - .pi / 2
-            let dist = i < half ? i : dotCount - 1 - i
-            let idx = min(barCount - 1, Int(Double(dist) / Double(half) * Double(barCount) * 0.85))
-            let val = smooth[idx]
-            let steps = max(1, min(maxDots, Int(val * CGFloat(maxDots) + 1.0)))
-            for s in 0..<steps {
-                let r = innerR - CGFloat(s) * (dotR * 2.55) - dotR * 1.4
-                guard r > minDim * 0.05 else { break }
-                let x = cx + cos(angle) * r
-                let y = cy + sin(angle) * r
-                let alpha = max(0.28, 1.0 - CGFloat(s) * 0.11)
-                ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
-                ctx.fillEllipse(in: CGRect(x: x - dotR, y: y - dotR, width: dotR * 2, height: dotR * 2))
-            }
-        }
-
-        // 3. Centered horizontal glowing red-orange symmetrical waveform
-        let waveW = min(w * 0.82, mainR * 3.1)
-        let waveBars = 64
-        let stepX = waveW / CGFloat(waveBars)
-        let startX = cx - waveW * 0.5
-        let maxBarH = minDim * 0.105 * (1.0 + beat * 0.25 * glowBoost)
-        let barW = max(2.0, stepX * 0.52)
-
-        for i in 0..<waveBars {
-            let norm = abs(CGFloat(i) / CGFloat(waveBars - 1) - 0.5) * 2.0
-            let idx = min(barCount - 1, Int(norm * CGFloat(barCount - 1) * 0.9))
-            let val = smooth[idx]
-            let env = 0.25 + 0.75 * (1.0 - norm * norm * 0.7)
-            let barH = max(3.0, val * maxBarH * env)
-            let x = startX + CGFloat(i) * stepX + (stepX - barW) * 0.5
-            let red = NSColor(srgbRed: 1.0, green: 0.22 + (1.0 - norm) * 0.22, blue: 0.12, alpha: 0.9)
-            ctx.setFillColor(red.cgColor)
-            let rect = CGRect(x: x, y: cy - barH, width: barW, height: barH * 2)
-            let path = CGPath(roundedRect: rect, cornerWidth: barW * 0.5, cornerHeight: barW * 0.5, transform: nil)
-            ctx.addPath(path)
-            ctx.fillPath()
-        }
-
-        ctx.restoreGState()
     }
 
-    private func drawWave(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let baseY = h * 0.56
-        let maxAmp = h * 0.22
+    private func updateSubwooferState(dt: CGFloat, snapshot: AudioSnapshot, cfg: AuraConfig) {
+        // Keep bass dynamics restrained like v9 (normal ~0.22..0.44 hugging inside donut, peaks burst out)
+        let bassRaw = min(1.0, CGFloat(snapshot.bass * 0.56 + snapshot.beat * 0.24) * CGFloat(snapshot.activeFade))
+        let bSpd: CGFloat = bassRaw > swBassSmooth ? 16.0 : 6.0
+        swBassSmooth += (bassRaw - swBassSmooth) * min(1.0, dt * bSpd)
+        swRotAngle += dt * 0.30 * (0.35 + swBassSmooth * 1.15)
+
+        // Spring-damped wing physics used by `.bounce`
+        if snapshot.beatTriggered && snapshot.activeFade > 0.12 {
+            swBeatIdx += 1
+            swTargetElev = swElevChoreo[swBeatIdx % swElevChoreo.count]
+        }
+        swElev += (swTargetElev - swElev) * min(1.0, dt * 6.2)
+        let burstTarget = 0.22 + pow(swBassSmooth, 1.35) * 1.38
+        let stiffness: CGFloat = burstTarget > swBurst ? 115.0 : 52.0
+        let damping: CGFloat = 13.0
+        swBurstVel += ((burstTarget - swBurst) * stiffness - swBurstVel * damping) * dt
+        swBurst = max(0.14, min(1.9, swBurst + swBurstVel * dt))
+
+        // Organic, crisp, dynamic v9/v6 liquid ripple (sqrt-compressed sensitivity so high config never clips flat!)
+        var raw = [CGFloat](repeating: 0, count: swHalfBins)
         let t = CGFloat(currentTime)
-        let layers: [(NSColor, CGFloat, CGFloat, CGFloat, CGFloat)] = [
-            (.white, 0, 1.06, 0, 2.0),
-            (pal.c1, 0, 1.0, 0.25, 3.4),
-            (pal.c2, 8, 0.78, 1.5, 2.6),
-            (pal.c3, -8, 0.62, 2.9, 2.2),
-        ]
-
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        for (color, yOff, amp, phase, width) in layers {
-            ctx.setStrokeColor(color.withAlphaComponent(0.82).cgColor)
-            ctx.setLineWidth(width)
-            ctx.beginPath()
-            for i in 0..<barCount {
-                let nx = CGFloat(i) / CGFloat(barCount - 1)
-                let x = w * 0.04 + nx * w * 0.92
-                let env = sin(nx * .pi)
-                let energy = smooth[i]
-                let osc = sin(nx * 12 + t * 3.4 + phase)
-                let y = baseY + yOff - energy * maxAmp * amp * env * (0.55 + 0.45 * osc)
-                if i == 0 { ctx.move(to: CGPoint(x: x, y: y)) }
-                else { ctx.addLine(to: CGPoint(x: x, y: y)) }
-            }
-            ctx.strokePath()
+        let sensScale = max(0.5, min(1.4, sqrt(max(0.1, CGFloat(cfg.sensitivity)))))
+        let focus: CGFloat = (swBassSmooth > 0.50) ? 0.80 : 0.18
+        for i in 0..<swHalfBins {
+            let u = CGFloat(i) / CGFloat(swHalfBins - 1) // 0 = bottom (6 o'clock), 1 = top (12 o'clock)
+            let idx = min(barCount - 1, Int(u * CGFloat(barCount - 1) * 0.88))
+            let fft = min(1.0, smooth[idx] * sensScale * 0.72)
+            let env = 0.18 + 0.82 * exp(-pow((u - focus) / 0.44, 2))
+            let w1 = pow(0.5 + 0.5 * sin(u * 20.0 - t * 5.2), 2.2)
+            let w2 = pow(0.5 + 0.5 * sin(u * 11.5 + t * 3.1 + 1.1), 2.0)
+            let w3 = pow(0.5 + 0.5 * cos(u * 31.0 - t * 7.8), 2.8) * 0.36
+            let flutter = 0.58 + 0.42 * sin(t * 9.0 + CGFloat(i) * 0.9)
+            let organic = (0.03 + (w1 * 0.48 + w2 * 0.36 + w3) * env * flutter) * (0.28 + swBassSmooth * 0.82)
+            raw[i] = min(0.88, max(0.02, fft * env * 0.46 + organic * 0.62))
         }
-        ctx.restoreGState()
-    }
-
-    private func drawGalaxy(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let cx = w * 0.5
-        let cy = h * 0.5
-        let scale = min(w, h)
-        let cols = [pal.c1, pal.c2, pal.c3]
-        var pts: [(CGPoint, NSColor, CGFloat, CGFloat)] = []
-        pts.reserveCapacity(galaxy.count)
-
-        for i in 0..<galaxy.count {
-            let energy = CGFloat(snap.bands[galaxy[i].band])
-            galaxy[i].angle += lastDt * galaxy[i].speed * (0.65 + CGFloat(snap.bass) * 2.2 + energy * 1.4)
-            let r = scale * galaxy[i].radius * (1 + CGFloat(snap.bass) * 0.32 * CGFloat(cfg.bassGlow) + energy * 0.16)
-            let p = CGPoint(x: cx + cos(galaxy[i].angle) * r * 1.25, y: cy + sin(galaxy[i].angle) * r * galaxy[i].tilt)
-            let sz = galaxy[i].size * (0.75 + energy * 1.65 + CGFloat(snap.beat) * 0.45)
-            pts.append((p, cols[galaxy[i].colorIdx], sz, energy))
-        }
-
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        let maxDistSq = pow(scale * 0.11, 2)
-        ctx.setLineWidth(1.0)
-        for i in 0..<pts.count {
-            let a = pts[i]
-            for j in (i + 1)..<min(i + 18, pts.count) {
-                let b = pts[j]
-                let dx = a.0.x - b.0.x
-                let dy = a.0.y - b.0.y
-                let dSq = dx * dx + dy * dy
-                if dSq < maxDistSq {
-                    let alpha = min(0.6, (1 - dSq / maxDistSq) * (0.14 + (a.3 + b.3) * 0.35))
-                    ctx.setStrokeColor(a.1.withAlphaComponent(alpha).cgColor)
-                    ctx.move(to: a.0)
-                    ctx.addLine(to: b.0)
-                    ctx.strokePath()
-                }
-            }
-        }
-        for p in pts {
-            ctx.setFillColor(p.1.withAlphaComponent(min(1, 0.45 + p.3 * 0.7)).cgColor)
-            ctx.fillEllipse(in: CGRect(x: p.0.x - p.2, y: p.0.y - p.2, width: p.2 * 2, height: p.2 * 2))
-        }
-        ctx.restoreGState()
-    }
-
-    // MARK: - 5 Bold New Visualizers (Terrain, Ferrofluid, Arc, Cymatics, Kaleido)
-
-    private func updateTerrainHistory(dt: CGFloat) {
-        terrainAccum += dt
-        guard terrainAccum >= 0.032 || terrainHistory.isEmpty else { return }
-        terrainAccum = 0
-        let sampleCount = 64
-        var row = [CGFloat](repeating: 0, count: sampleCount)
-        for i in 0..<sampleCount {
-            // Symmetric mountain distribution: bass in the middle peaks, mids/highs along flanks
-            let u = CGFloat(i) / CGFloat(sampleCount - 1)
-            let distFromCenter = abs(u - 0.5) * 2.0
-            let bIdx = min(barCount - 1, Int(distFromCenter * CGFloat(barCount - 1) * 0.85))
-            let bPrev = max(0, bIdx - 1)
-            let bNext = min(barCount - 1, bIdx + 1)
-            let avg = (smooth[bPrev] + smooth[bIdx] * 2.0 + smooth[bNext]) * 0.25
-            let env = pow(sin(u * .pi), 1.25)
-            // Dual-peak canyon silhouette
-            let canyon = 0.55 + 0.45 * sin(u * .pi * 2.0 - .pi * 0.5)
-            let ridge = avg * env * (0.65 + 0.35 * (1.0 - canyon * 0.45))
-            row[i] = ridge
-        }
-        terrainHistory.insert(row, at: 0)
-        if terrainHistory.count > 28 {
-            terrainHistory.removeLast()
+        for i in 0..<swHalfBins {
+            let prev = raw[max(0, i - 1)]
+            let next = raw[min(swHalfBins - 1, i + 1)]
+            let target = (prev + raw[i] * 2.2 + next) / 4.2
+            let spd: CGFloat = target > swRipple[i] ? 22.0 : 9.0
+            swRipple[i] += (target - swRipple[i]) * min(1.0, dt * spd)
+            swEcho[i] += (swRipple[i] - swEcho[i]) * min(1.0, dt * 3.6)
         }
     }
 
-    /// 1. 声波山脉 — 3D Perspective Pulsar Ridge (Joy Division × Synthwave Cyber Canyon)
-    private func drawTerrain(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        guard !terrainHistory.isEmpty else { return }
-        let rows = terrainHistory.count
-        let horizonY = h * 0.38
-        let nearY = h * 0.88
-        let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
-        let t = CGFloat(currentTime)
+    private func buildSubwooferWingPath(innerR: CGFloat, outerR: CGFloat, wingMode: SubwooferWingMode, time: CGFloat) -> CGMutablePath {
+        let segs = 200
+        let span = outerR - innerR
+        let path = CGMutablePath()
 
-        // Draw far-to-near so closer ridges cleanly occlude distant ones
-        for rIdx in stride(from: rows - 1, through: 0, by: -1) {
-            let row = terrainHistory[rIdx]
-            let depth = CGFloat(rIdx) / CGFloat(max(1, rows - 1)) // 0 = front, 1 = horizon
-            let persp = pow(1.0 - depth, 1.55)                    // 1 = front, 0 = horizon
-            let baseY = horizonY + (nearY - horizonY) * persp
-            let rowW = w * (0.42 + 0.56 * persp)
-            let startX = (w - rowW) * 0.5
-            let maxPeakH = h * (0.045 + 0.19 * persp) * (1.0 + beat * 0.14)
-            let count = row.count
-
-            var pts = [CGPoint]()
-            pts.reserveCapacity(count)
-            var peakPt = CGPoint.zero
-            var peakVal: CGFloat = 0
-
-            for i in 0..<count {
-                let u = CGFloat(i) / CGFloat(count - 1)
-                let x = startX + u * rowW
-                let organic = (sin(u * 14.0 + t * 1.4 - CGFloat(rIdx) * 0.35) * 0.5 + 0.5) * 0.08 * pow(sin(u * .pi), 1.5)
-                let val = row[i] + organic * CGFloat(snap.activeFade)
-                let y = baseY - val * maxPeakH
-                let pt = CGPoint(x: x, y: y)
-                pts.append(pt)
-                if rIdx == 0 && val > peakVal {
-                    peakVal = val
-                    peakPt = pt
-                }
-            }
-
-            // Build smooth ridge curve via quadratic midpoints
-            let ridgePath = CGMutablePath()
-            ridgePath.move(to: pts[0])
-            for i in 1..<(count - 1) {
-                let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5)
-                ridgePath.addQuadCurve(to: mid, control: pts[i])
-            }
-            if let last = pts.last { ridgePath.addLine(to: last) }
-
-            // Dark translucent mountain body fill for true 3D occlusion
-            let fillPath = ridgePath.mutableCopy()!
-            fillPath.addLine(to: CGPoint(x: startX + rowW, y: baseY + h * 0.08))
-            fillPath.addLine(to: CGPoint(x: startX, y: baseY + h * 0.08))
-            fillPath.closeSubpath()
-
-            ctx.saveGState()
-            let occludeAlpha = (0.28 + 0.42 * persp) * (cfg.wallpaperPreset == .transparent ? 0.55 : 0.92)
-            ctx.setFillColor(NSColor(red: 0.02, green: 0.03, blue: 0.08, alpha: occludeAlpha).cgColor)
-            ctx.addPath(fillPath)
-            ctx.fillPath()
-
-            // Glowing ridge crest (additive neon)
-            ctx.setBlendMode(.plusLighter)
-            let col = paletteColor(pal, min(1, depth * 1.15))
-            let lineAlpha = 0.16 + 0.84 * pow(1.0 - depth, 0.8)
-
-            // Outer aura on closer ridges
-            if rIdx < 12 {
-                let auraFade = 1.0 - CGFloat(rIdx) / 12.0
-                ctx.setStrokeColor(col.withAlphaComponent(0.24 * auraFade).cgColor)
-                ctx.setLineWidth(4.0 + 3.0 * auraFade)
-                ctx.addPath(ridgePath)
-                ctx.strokePath()
-            }
-
-            // Crisp neon crest
-            ctx.setStrokeColor(rIdx == 0 ? NSColor.white.withAlphaComponent(0.95).cgColor : col.withAlphaComponent(lineAlpha).cgColor)
-            ctx.setLineWidth(0.9 + 1.45 * persp)
-            ctx.addPath(ridgePath)
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            if rIdx == 0 && snap.beatTriggered && peakVal > 0.35 {
-                spawnSpark(x: peakPt.x, y: peakPt.y - 4, color: pal.c1, scale: 1.2)
-            }
-        }
-    }
-
-    private func updateFerroDroplets(dt: CGFloat, snapshot: AudioSnapshot, cfg: AuraConfig) {
-        if snapshot.beatTriggered && snapshot.activeFade > 0.15 {
-            let burst = Int.random(in: 2...4)
-            for _ in 0..<burst {
-                guard ferroDroplets.count < 26 else { break }
-                ferroDroplets.append(FerroDroplet(
-                    angle: CGFloat.random(in: 0..<(CGFloat.pi * 2)),
-                    dist: 1.05,
-                    vDist: CGFloat.random(in: 0.85...1.95) * (0.7 + CGFloat(snapshot.bass) * 0.8),
-                    vAngle: CGFloat.random(in: -0.6...0.6),
-                    radius: CGFloat.random(in: 3.5...9.5),
-                    life: 1.0,
-                    colorIdx: Int.random(in: 0...2)
-                ))
-            }
-        }
-        for i in stride(from: ferroDroplets.count - 1, through: 0, by: -1) {
-            // Magnetic spring gravity pulls droplets back into the liquid core
-            let springPull = (ferroDroplets[i].dist - 0.85) * 4.2
-            ferroDroplets[i].vDist -= springPull * dt
-            ferroDroplets[i].vDist *= pow(0.32, dt)
-            ferroDroplets[i].dist += ferroDroplets[i].vDist * dt
-            ferroDroplets[i].angle += ferroDroplets[i].vAngle * dt
-            ferroDroplets[i].life -= dt * 0.58
-            if ferroDroplets[i].life <= 0 || ferroDroplets[i].dist < 0.78 {
-                ferroDroplets.remove(at: i)
-            }
-        }
-    }
-
-    /// 2. 磁流体 — Physical Ferrofluid Liquid-Metal Core with Magnetic Spikes & Tethered Droplets
-    private func drawFerrofluid(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let cx = w * 0.5
-        let cy = h * 0.5
-        let minDim = min(w, h)
-        let t = CGFloat(currentTime)
-        let bass = CGFloat(snap.bass)
-        let mid = CGFloat(snap.mid)
-        let treble = CGFloat(snap.treble)
-        let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
-        let baseR = minDim * 0.145 * (1.0 + beat * 0.13 + bass * 0.08)
-
-        // 1. Background magnetic aura
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let auraCols = [
-            pal.c1.withAlphaComponent(0.28 + beat * 0.22).cgColor,
-            pal.c2.withAlphaComponent(0.12).cgColor,
-            NSColor.clear.cgColor,
-        ] as CFArray
-        if let grad = CGGradient(colorsSpace: cs, colors: auraCols, locations: [0.0, 0.52, 1.0]) {
-            ctx.drawRadialGradient(
-                grad,
-                startCenter: CGPoint(x: cx, y: cy), startRadius: baseR * 0.4,
-                endCenter: CGPoint(x: cx, y: cy), endRadius: baseR * 2.55,
-                options: []
-            )
-        }
-        ctx.restoreGState()
-
-        // Helper to build organic ferrofluid spike contour
-        func buildBlobPath(scale: CGFloat, phaseOff: CGFloat, spikeGain: CGFloat) -> CGMutablePath {
-            let segs = 120
-            var pts = [CGPoint]()
-            pts.reserveCapacity(segs)
-            for i in 0..<segs {
-                let theta = CGFloat(i) / CGFloat(segs) * .pi * 2
-                let sym = i <= segs / 2 ? i : segs - i
-                let bIdx = min(barCount - 1, Int(CGFloat(sym) / CGFloat(segs / 2) * CGFloat(barCount - 1) * 0.72))
-                let fft = smooth[bIdx]
-
-                // Multi-harmonic standing spikes shaped with power curve for sharp magnetic tips
-                let h1 = max(0, sin(theta * 7.0 + t * 2.2 + phaseOff))
-                let h2 = max(0, sin(theta * 11.0 - t * 3.1 + phaseOff * 1.4))
-                let h3 = max(0, sin(theta * 5.0 + t * 1.3 - phaseOff * 0.7))
-                let spikeWave = pow(h1, 2.2) * (0.38 + bass * 0.9)
-                    + pow(h2, 2.5) * (0.24 + mid * 0.85)
-                    + pow(h3, 1.8) * (0.18 + treble * 0.7)
-
-                let disp = (fft * 0.44 + spikeWave * 0.34) * baseR * spikeGain
-                let r = baseR * scale + disp
-                pts.append(CGPoint(x: cx + cos(theta) * r, y: cy + sin(theta) * r))
-            }
-            let path = CGMutablePath()
-            let firstMid = CGPoint(x: (pts[segs - 1].x + pts[0].x) * 0.5, y: (pts[segs - 1].y + pts[0].y) * 0.5)
-            path.move(to: firstMid)
-            for i in 0..<segs {
-                let next = pts[(i + 1) % segs]
-                let midPt = CGPoint(x: (pts[i].x + next.x) * 0.5, y: (pts[i].y + next.y) * 0.5)
-                path.addQuadCurve(to: midPt, control: pts[i])
-            }
-            path.closeSubpath()
-            return path
-        }
-
-        let mainPath = buildBlobPath(scale: 1.0, phaseOff: 0, spikeGain: 1.0)
-        let rimPath1 = buildBlobPath(scale: 1.035, phaseOff: 0.14, spikeGain: 1.06)
-        let rimPath2 = buildBlobPath(scale: 0.975, phaseOff: -0.14, spikeGain: 0.94)
-
-        // 2. Chromatic iridescent outer rims (additive)
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        ctx.setStrokeColor(pal.c3.withAlphaComponent(0.55).cgColor)
-        ctx.setLineWidth(5.5)
-        ctx.addPath(rimPath1)
-        ctx.strokePath()
-
-        ctx.setStrokeColor(pal.c1.withAlphaComponent(0.75).cgColor)
-        ctx.setLineWidth(3.0)
-        ctx.addPath(rimPath2)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        // 3. Obsidian glossy liquid metal core with specular reflection
-        ctx.saveGState()
-        ctx.addPath(mainPath)
-        ctx.clip()
-
-        let coreCols = [
-            NSColor(red: 0.16, green: 0.20, blue: 0.34, alpha: 0.96).cgColor,
-            NSColor(red: 0.04, green: 0.05, blue: 0.11, alpha: 0.96).cgColor,
-            NSColor(red: 0.01, green: 0.01, blue: 0.03, alpha: 0.98).cgColor,
-        ] as CFArray
-        if let coreGrad = CGGradient(colorsSpace: cs, colors: coreCols, locations: [0.0, 0.45, 1.0]) {
-            ctx.drawRadialGradient(
-                coreGrad,
-                startCenter: CGPoint(x: cx - baseR * 0.32, y: cy - baseR * 0.32),
-                startRadius: baseR * 0.04,
-                endCenter: CGPoint(x: cx, y: cy),
-                endRadius: baseR * 1.45,
-                options: [.drawsAfterEndLocation]
-            )
-        }
-
-        // Inner swirling magnetic ribbon inside the liquid core
-        ctx.setBlendMode(.plusLighter)
-        let innerPath = buildBlobPath(scale: 0.56, phaseOff: t * 0.9, spikeGain: 0.65)
-        ctx.setStrokeColor(pal.c2.withAlphaComponent(0.55 + mid * 0.35).cgColor)
-        ctx.setLineWidth(2.2)
-        ctx.addPath(innerPath)
-        ctx.strokePath()
-
-        // Glossy wet highlight crescent
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.22).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - baseR * 0.44, y: cy - baseR * 0.46, width: baseR * 0.34, height: baseR * 0.20))
-        ctx.restoreGState()
-
-        // 4. Crisp white-tinted rim highlight
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
-        ctx.setLineWidth(1.4)
-        ctx.addPath(mainPath)
-        ctx.strokePath()
-
-        // 5. Escaping & magnetically returning ferrofluid droplets with glowing tethers
-        let palCols = [pal.c1, pal.c2, pal.c3]
-        for d in ferroDroplets {
-            let rDist = baseR * d.dist
-            let dx = cx + cos(d.angle) * rDist
-            let dy = cy + sin(d.angle) * rDist
-            let col = palCols[d.colorIdx]
-            let alpha = min(1.0, d.life * 1.4)
-
-            // Liquid tether when near the core
-            if d.dist < 1.65 {
-                let ax = cx + cos(d.angle) * (baseR * 0.98)
-                let ay = cy + sin(d.angle) * (baseR * 0.98)
-                ctx.setStrokeColor(col.withAlphaComponent(0.45 * alpha).cgColor)
-                ctx.setLineWidth(max(1.0, d.radius * 0.36 * (1.7 - d.dist)))
-                ctx.beginPath()
-                ctx.move(to: CGPoint(x: ax, y: ay))
-                ctx.addLine(to: CGPoint(x: dx, y: dy))
-                ctx.strokePath()
-            }
-
-            let rr = d.radius * (0.65 + 0.35 * alpha)
-            ctx.setFillColor(col.withAlphaComponent(0.35 * alpha).cgColor)
-            ctx.fillEllipse(in: CGRect(x: dx - rr * 1.8, y: dy - rr * 1.8, width: rr * 3.6, height: rr * 3.6))
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.92 * alpha).cgColor)
-            ctx.fillEllipse(in: CGRect(x: dx - rr, y: dy - rr, width: rr * 2, height: rr * 2))
-        }
-        ctx.restoreGState()
-    }
-
-    private func nextArcRand(_ state: inout UInt64) -> CGFloat {
-        state = state &* 6364136223846793005 &+ 1442695040888963407
-        let v = Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
-        return CGFloat(v * 2.0 - 1.0) // -1 ... +1
-    }
-
-    /// 3. 高压电弧 — Tesla Fractal Lightning Bridge Driven by Live FFT Spectrum
-    private func drawArc(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let leftX = w * 0.09
-        let rightX = w * 0.91
-        let midY = h * 0.54
-        let span = rightX - leftX
-        let bass = CGFloat(snap.bass)
-        let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
-        let t = CGFloat(currentTime)
-        var rng = arcSeed
-
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        // Draw twin Tesla electrode nodes on left & right
-        let nodeR = (14.0 + bass * 16.0 + beat * 12.0)
-        for nx in [leftX, rightX] {
-            let cs = CGColorSpaceCreateDeviceRGB()
-            let cols = [
-                NSColor.white.withAlphaComponent(0.95).cgColor,
-                pal.c1.withAlphaComponent(0.55).cgColor,
-                pal.c2.withAlphaComponent(0.15).cgColor,
-                NSColor.clear.cgColor,
-            ] as CFArray
-            if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0, 0.25, 0.6, 1]) {
-                ctx.drawRadialGradient(
-                    g,
-                    startCenter: CGPoint(x: nx, y: midY), startRadius: 1,
-                    endCenter: CGPoint(x: nx, y: midY), endRadius: nodeR * 2.8,
-                    options: []
-                )
-            }
-            ctx.setStrokeColor(pal.c1.withAlphaComponent(0.65).cgColor)
-            ctx.setLineWidth(1.4)
-            ctx.strokeEllipse(in: CGRect(x: nx - nodeR, y: midY - nodeR, width: nodeR * 2, height: nodeR * 2))
-        }
-
-        // 4 layered high-voltage plasma bolts
-        let boltConfigs: [(NSColor, CGFloat, CGFloat, CGFloat)] = [
-            (pal.c1, 1.00, 1.00, 0.0),
-            (pal.c2, 0.78, -0.82, 1.7),
-            (pal.c3, 0.62, 0.65, 3.1),
-            (.white, 0.45, -0.45, 4.5),
-        ]
-
-        let segs = 64
-        for (bIdx, (color, ampScale, dirSign, phase)) in boltConfigs.enumerated() {
-            var pts = [CGPoint]()
-            pts.reserveCapacity(segs + 1)
-            var branchOrigins: [(CGPoint, CGFloat)] = []
-
+        if wingMode == .classic {
+            // Exact v9 single-layer wing formula (restrained crescent inside ring, smooth gentle lobes on big hits)
+            let shift = sin(time * 0.27) * 0.52
+            let e = max(0, swBassSmooth - 0.08)
             for i in 0...segs {
-                let u = CGFloat(i) / CGFloat(segs)
-                let x = leftX + u * span
-                let env = sin(u * .pi)
-                let fftIdx = min(barCount - 1, Int(u * CGFloat(barCount - 1)))
-                let fft = smooth[fftIdx]
-
-                // Macro envelope shaped by spectrum + high-voltage fractal jaggedness
-                let macroY = dirSign * fft * h * 0.20 * ampScale * env
-                    + sin(u * 9.0 + t * 5.0 + phase) * h * 0.025 * env
-                let jitterAmp = (10.0 + fft * h * 0.13 + beat * 28.0) * env * ampScale
-                let jitter = nextArcRand(&rng) * jitterAmp
-                let y = midY + macroY + jitter
-                let pt = CGPoint(x: x, y: y)
-                pts.append(pt)
-
-                if bIdx < 2 && i > 6 && i < segs - 6 && fft > 0.34 && nextArcRand(&rng) > 0.62 {
-                    branchOrigins.append((pt, fft))
-                }
-            }
-
-            let path = CGMutablePath()
-            path.move(to: pts[0])
-            for i in 1...segs { path.addLine(to: pts[i]) }
-
-            // 3-pass plasma glow: wide halo -> saturated bolt -> incandescent white core
-            ctx.setStrokeColor(color.withAlphaComponent(0.16 + beat * 0.14).cgColor)
-            ctx.setLineWidth(11.0 * ampScale + beat * 5.0)
-            ctx.addPath(path)
-            ctx.strokePath()
-
-            ctx.setStrokeColor(color.withAlphaComponent(0.75).cgColor)
-            ctx.setLineWidth(3.0 * ampScale + beat * 1.4)
-            ctx.addPath(path)
-            ctx.strokePath()
-
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
-            ctx.setLineWidth(max(0.9, 1.3 * ampScale))
-            ctx.addPath(path)
-            ctx.strokePath()
-
-            // Forked secondary lightning branches
-            for (origin, energy) in branchOrigins.prefix(5) {
-                let bPath = CGMutablePath()
-                bPath.move(to: origin)
-                var cur = origin
-                let upDown: CGFloat = nextArcRand(&rng) >= 0 ? 1 : -1
-                let steps = 5
-                for s in 0..<steps {
-                    let decay = 1.0 - CGFloat(s) / CGFloat(steps)
-                    cur.x += nextArcRand(&rng) * 34.0 * decay + (cur.x < w * 0.5 ? 10 : -10)
-                    cur.y += upDown * (14.0 + energy * 32.0) * decay + nextArcRand(&rng) * 14.0
-                    bPath.addLine(to: cur)
-                }
-                ctx.setStrokeColor(color.withAlphaComponent(0.32).cgColor)
-                ctx.setLineWidth(4.0)
-                ctx.addPath(bPath)
-                ctx.strokePath()
-
-                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.82).cgColor)
-                ctx.setLineWidth(1.0)
-                ctx.addPath(bPath)
-                ctx.strokePath()
-
-                if snap.beatTriggered && Double.random(in: 0...1) < 0.35 {
-                    spawnSpark(x: cur.x, y: cur.y, color: color, scale: 1.3)
-                }
-            }
-        }
-        ctx.restoreGState()
-    }
-
-    /// 4. 声学共振 — Chladni Standing-Wave Cymatics Acoustic Resonance Plate
-    private func drawCymatics(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let cx = w * 0.5
-        let cy = h * 0.5
-        let maxR = min(w, h) * 0.34
-        let t = CGFloat(currentTime)
-        let bass = CGFloat(snap.bass)
-        let mid = CGFloat(snap.mid)
-        let treble = CGFloat(snap.treble)
-        let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
-        let m = cymaticM
-        let n = cymaticN
-
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-
-        // Outer resonant plate boundary
-        let plateR = maxR * (1.0 + beat * 0.04)
-        ctx.setStrokeColor(pal.c1.withAlphaComponent(0.28 + beat * 0.25).cgColor)
-        ctx.setLineWidth(1.3)
-        ctx.strokeEllipse(in: CGRect(x: cx - plateR, y: cy - plateR, width: plateR * 2, height: plateR * 2))
-
-        // 1. Harmonic standing-wave nodal contour ribbons (7 layered interference modes)
-        let layers = 7
-        let segs = 144
-        for l in 0..<layers {
-            let frac = CGFloat(l + 1) / CGFloat(layers)
-            let ringR = maxR * (0.20 + frac * 0.78)
-            let rot = t * (l % 2 == 0 ? 0.18 : -0.14) + CGFloat(l) * 0.35
-            let col = paletteColor(pal, frac)
-            let bandIdx = min(barCount - 1, Int(frac * 58))
-            let bandAmp = smooth[bandIdx]
-
-            let path = CGMutablePath()
-            for i in 0...segs {
-                let theta = CGFloat(i) / CGFloat(segs) * .pi * 2
-                // Chladni standing wave interference
-                let waveA = cos(n * (theta + rot)) * sin(m * frac * .pi)
-                let waveB = cos(m * (theta - rot * 0.7)) * sin(n * frac * .pi)
-                let nodal = (waveA + waveB * 0.75) * (0.14 + bandAmp * 0.24 + bass * 0.12)
-                let fine = cos((n + m) * theta + t * 1.6) * treble * 0.055
-                let r = ringR * (1.0 + nodal + fine)
-                let pt = CGPoint(x: cx + cos(theta) * r, y: cy + sin(theta) * r)
+                let th = CGFloat(i) / CGFloat(segs) * .pi * 2
+                let a = th - shift
+                let side = abs(sin(a))
+                let topBias = 0.45 + 0.55 * sin(a * 2.0 + time * 1.15)
+                let mainEar = pow(side, 1.45) * pow(max(0, topBias), 0.78)
+                let aux = pow(max(0, cos(a * 3.0 - time * 0.9)), 3.2) * 0.22
+                let r = innerR + span * (0.04 + (mainEar + aux) * e * 1.48)
+                let pt = CGPoint(x: cos(th) * r, y: sin(th) * r)
                 if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
             }
-            path.closeSubpath()
-
-            // Soft glow + crisp nodal silk line
-            ctx.setStrokeColor(col.withAlphaComponent(0.16 + bandAmp * 0.22).cgColor)
-            ctx.setLineWidth(4.2)
-            ctx.addPath(path)
-            ctx.strokePath()
-
-            ctx.setStrokeColor(col.withAlphaComponent(0.55 + bandAmp * 0.4).cgColor)
-            ctx.setLineWidth(1.25)
-            ctx.addPath(path)
-            ctx.strokePath()
-        }
-
-        // 2. Resonant Chladni sand particles locked onto nodal contours (288 glowing grains)
-        let radialRings = 12
-        let angularPts = 24
-        for ri in 1...radialRings {
-            let rNorm = CGFloat(ri) / CGFloat(radialRings)
-            let col = paletteColor(pal, rNorm)
-            for ai in 0..<angularPts {
-                let baseTheta = CGFloat(ai) / CGFloat(angularPts) * .pi * 2 + t * 0.12 * (ri % 2 == 0 ? 1 : -1)
-                let chladni = cos(n * baseTheta) * sin(m * rNorm * .pi) + cos(m * baseTheta) * sin(n * rNorm * .pi)
-                // Grains vibrate away from antinodes and settle tightly near nodal lines (chladni ≈ 0)
-                let settle = max(0, 1.0 - abs(chladni) * 1.15)
-                let displacedR = maxR * (rNorm + chladni * 0.075 * (0.5 + mid))
-                let px = cx + cos(baseTheta) * displacedR
-                let py = cy + sin(baseTheta) * displacedR
-                let dotR = (1.1 + settle * 2.1) * (0.85 + beat * 0.4)
-                let alpha = 0.22 + settle * 0.78
-
-                ctx.setFillColor((settle > 0.72 ? NSColor.white : col).withAlphaComponent(alpha).cgColor)
-                ctx.fillEllipse(in: CGRect(x: px - dotR, y: py - dotR, width: dotR * 2, height: dotR * 2))
+        } else {
+            // v9 single-layer wing + v6 spring-damped harmonic bounce
+            let sigma: CGFloat = 0.43
+            let phaseJitter = time * 0.9
+            for i in 0...segs {
+                let th = CGFloat(i) / CGFloat(segs) * .pi * 2
+                let folded = atan2(sin(th), abs(cos(th)))
+                let d = folded - swElev
+                let primary = exp(-(d * d) / (2.0 * sigma * sigma))
+                let secD = (folded + swElev * 0.65) / (sigma * 1.25)
+                let secondary = exp(-(secD * secD)) * 0.22
+                let organic = 1.0 + 0.07 * sin(th * 4.0 + phaseJitter) + 0.04 * cos(th * 6.0 - phaseJitter * 1.3)
+                let r = innerR + span * (0.04 + (primary + secondary) * swBurst * 0.76 * organic)
+                let pt = CGPoint(x: cos(th) * r, y: sin(th) * r)
+                if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
             }
         }
-        ctx.restoreGState()
+        path.closeSubpath()
+        return path
     }
 
-    // MARK: - 4 Pure-Physics Visualizers (FlowField, Curtain, Vortex, Oscilloscope)
+    /// Evaluates the exact quadratic-midpoint spline into dense polyline points so the connecting hairline
+    /// AND the uniform-arc-length white pearls lie on the EXACT same mathematical curve (zero double-image blur!).
+    private func sampleSmoothClosedLoop(_ pts: [CGPoint], substeps: Int = 4) -> (path: CGMutablePath, samples: [CGPoint]) {
+        let p = CGMutablePath()
+        let n = pts.count
+        var samples: [CGPoint] = []
+        guard n >= 3 else { return (p, samples) }
+        samples.reserveCapacity(n * substeps)
 
-    private func makeFlowParticle(w: CGFloat, h: CGFloat, randomAge: Bool) -> FlowParticle {
-        let x = CGFloat.random(in: 0...max(1, w))
-        let y = CGFloat.random(in: (h * 0.14)...max(h * 0.15, h * 0.90))
-        let maxAge = CGFloat.random(in: 2.2...5.2)
-        return FlowParticle(
-            x: x, y: y,
-            trail: [CGPoint(x: x, y: y)],
-            age: randomAge ? CGFloat.random(in: 0...maxAge) : 0,
-            maxAge: maxAge,
-            speed: CGFloat.random(in: 65...155),
-            band: Int.random(in: 0..<barCount),
-            colorIdx: Int.random(in: 0...2)
-        )
+        let firstMid = CGPoint(x: (pts[n - 1].x + pts[0].x) * 0.5, y: (pts[n - 1].y + pts[0].y) * 0.5)
+        p.move(to: firstMid)
+        var prev = firstMid
+        for i in 0..<n {
+            let ctrl = pts[i]
+            let next = pts[(i + 1) % n]
+            let end = CGPoint(x: (ctrl.x + next.x) * 0.5, y: (ctrl.y + next.y) * 0.5)
+            p.addQuadCurve(to: end, control: ctrl)
+            for s in 1...substeps {
+                let u = CGFloat(s) / CGFloat(substeps)
+                let inv = 1.0 - u
+                let x = inv * inv * prev.x + 2.0 * inv * u * ctrl.x + u * u * end.x
+                let y = inv * inv * prev.y + 2.0 * inv * u * ctrl.y + u * u * end.y
+                samples.append(CGPoint(x: x, y: y))
+            }
+            prev = end
+        }
+        p.closeSubpath()
+        return (p, samples)
     }
 
-    private func updateFlowField(dt: CGFloat, w: CGFloat, h: CGFloat, snapshot: AudioSnapshot, cfg: AuraConfig) {
-        guard w > 40, h > 40 else { return }
-        let targetCount = 240
-        if flowParticles.count < targetCount {
-            for _ in flowParticles.count..<targetCount {
-                flowParticles.append(makeFlowParticle(w: w, h: h, randomAge: true))
+    private func drawSubwooferDottedLoop(_ ctx: CGContext, pts: [CGPoint], dotStep: CGFloat, dotR: CGFloat, innerR: CGFloat, alphaScale: CGFloat, color: NSColor = .white) {
+        let n = pts.count
+        guard n >= 3 else { return }
+        var carry: CGFloat = 0
+        for i in 0..<n {
+            let p0 = pts[i]
+            let p1 = pts[(i + 1) % n]
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let segLen = hypot(dx, dy)
+            guard segLen > 0.001 else { continue }
+            var d = carry
+            while d <= segLen {
+                let u = d / segLen
+                let x = p0.x + dx * u
+                let y = p0.y + dy * u
+                let rHere = hypot(x, y)
+                let depth = min(1.0, max(0.0, (innerR - rHere) / (innerR * 0.28)))
+                // Crisp high-contrast pearlescent dots (bright even on shallow curves, gleaming on peaks!)
+                let r = dotR * (0.78 + depth * 0.36)
+                let a = min(1.0, (0.56 + depth * 0.44) * alphaScale)
+                ctx.setFillColor(color.withAlphaComponent(a).cgColor)
+                ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
+                d += dotStep
             }
-        }
-        let t = CGFloat(currentTime)
-        let bass = CGFloat(snapshot.bass)
-        let mid = CGFloat(snapshot.mid)
-        let beat = CGFloat(snapshot.beat) * CGFloat(cfg.bassGlow)
-        let speedBoost = 0.72 + mid * 1.45 + beat * 1.35
-
-        for i in 0..<flowParticles.count {
-            flowParticles[i].age += dt
-            let px = flowParticles[i].x
-            let py = flowParticles[i].y
-            let nx = (px / w) * 3.2
-            let ny = (py / h) * 2.4
-
-            // Smooth curl-like vector field perturbed by bass swirl
-            let swirl = 1.0 + bass * 0.85
-            let ang = sin(nx * 1.9 + t * 0.42) * cos(ny * 1.7 - t * 0.34) * .pi * 2.0 * swirl
-                + cos((nx - ny) * 1.3 + t * 0.28) * .pi * 0.85
-            let bandBoost = 0.65 + smooth[flowParticles[i].band] * 1.65
-            let spd = flowParticles[i].speed * speedBoost * bandBoost
-
-            let newX = px + cos(ang) * spd * dt
-            let newY = py + sin(ang) * spd * dt
-            flowParticles[i].x = newX
-            flowParticles[i].y = newY
-            flowParticles[i].trail.append(CGPoint(x: newX, y: newY))
-            if flowParticles[i].trail.count > 12 {
-                flowParticles[i].trail.removeFirst()
-            }
-
-            if flowParticles[i].age >= flowParticles[i].maxAge ||
-                newX < -30 || newX > w + 30 || newY < -30 || newY > h + 30 {
-                flowParticles[i] = makeFlowParticle(w: w, h: h, randomAge: false)
-            }
+            carry = d - segLen
         }
     }
 
-    /// 5. 流体场线 — Refik Anadol Curl-Noise Vector Flow Field
-    private func drawFlowField(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        guard !flowParticles.isEmpty else { return }
-        let palCols = [pal.c1, pal.c2, pal.c3]
-        let treble = CGFloat(snap.treble)
-
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        for p in flowParticles {
-            let cnt = p.trail.count
-            guard cnt >= 2 else { continue }
-            let lifeFrac = p.age / max(0.01, p.maxAge)
-            let fade = sin(min(1, max(0, lifeFrac)) * .pi)
-            let energy = smooth[p.band]
-            let alpha = fade * (0.28 + energy * 0.62)
-            guard alpha > 0.02 else { continue }
-
-            let col = palCols[p.colorIdx]
-            let path = CGMutablePath()
-            path.move(to: p.trail[0])
-            for k in 1..<cnt { path.addLine(to: p.trail[k]) }
-
-            // Soft silk filament glow
-            ctx.setStrokeColor(col.withAlphaComponent(alpha * 0.30).cgColor)
-            ctx.setLineWidth(3.6 + energy * 2.2)
-            ctx.addPath(path)
-            ctx.strokePath()
-
-            // Crisp luminous stream core
-            ctx.setStrokeColor(col.withAlphaComponent(alpha * 0.92).cgColor)
-            ctx.setLineWidth(1.0 + energy * 0.9)
-            ctx.addPath(path)
-            ctx.strokePath()
-
-            // Subtle bright leading spark on energetic filaments
-            if energy > 0.38, let head = p.trail.last {
-                let r = 1.2 + energy * 1.4 + treble * 0.8
-                ctx.setFillColor(NSColor.white.withAlphaComponent(alpha * 0.9).cgColor)
-                ctx.fillEllipse(in: CGRect(x: head.x - r, y: head.y - r, width: r * 2, height: r * 2))
-            }
-        }
-        ctx.restoreGState()
-    }
-
-    /// 6. 极光光幕 — Volumetric 3D-Folded Arctic Aurora Borealis Curtains Converging to Magnetic Zenith
-    private func drawCurtain(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let t = CGFloat(currentTime)
-        let bass = CGFloat(snap.bass)
-        let mid = CGFloat(snap.mid)
-        let treble = CGFloat(snap.treble)
-        let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
-
-        // Magnetic zenith high above screen center: gives monumental wide-angle Arctic sky perspective
-        let zenith = CGPoint(x: w * 0.5, y: -h * 1.05)
-
-        // 3 sweeping 3D folded curtains (far -> mid -> near)
-        let curtains: [(baseY: CGFloat, rayH: CGFloat, alpha: CGFloat, phase: CGFloat, speed: CGFloat, foldAmp: CGFloat, botCol: NSColor, midCol: NSColor, topCol: NSColor)] = [
-            (h * 0.52, h * 0.42, 0.52, 0.4, 0.36, 0.065, pal.c2, pal.c3, pal.c3),
-            (h * 0.62, h * 0.46, 0.78, 2.3, 0.48, 0.080, pal.c1, pal.c2, pal.c3),
-            (h * 0.72, h * 0.50, 1.00, 4.1, 0.60, 0.055, pal.c1, pal.c1, pal.c2),
-        ]
-
-        let segs = 76
-        let altBands = 14
-
-        ctx.saveGState()
-        ctx.setBlendMode(.plusLighter)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        for c in curtains {
-            var basePts = [CGPoint]()
-            var dirs = [CGPoint]()
-            var heights = [CGFloat]()
-            var energies = [CGFloat]()
-            basePts.reserveCapacity(segs)
-            dirs.reserveCapacity(segs)
-            heights.reserveCapacity(segs)
-            energies.reserveCapacity(segs)
-
-            for i in 0..<segs {
-                let u = CGFloat(i) / CGFloat(segs - 1)
-                // Smooth 5-tap averaged FFT so aurora flows like silk instead of jagged spikes
-                let centerIdx = Int(u * CGFloat(barCount - 1))
-                var fftSum: CGFloat = 0
-                var weightSum: CGFloat = 0
-                for k in -2...2 {
-                    let idx = min(barCount - 1, max(0, centerIdx + k))
-                    let wt: CGFloat = (k == 0) ? 3.0 : (abs(k) == 1 ? 2.0 : 1.0)
-                    fftSum += smooth[idx] * wt
-                    weightSum += wt
-                }
-                let fft = fftSum / weightSum
-
-                // 3D sweeping S-curve ribbon fold
-                let wave1 = sin(u * 5.2 + t * c.speed + c.phase)
-                let wave2 = cos(u * 2.7 - t * c.speed * 0.65 + c.phase * 1.4)
-                let wave3 = sin(u * 9.5 - t * c.speed * 1.35 + c.phase * 0.7)
-                let x = -w * 0.08 + u * (w * 1.16) + wave1 * w * c.foldAmp
-                let y = c.baseY
-                    + wave1 * h * 0.068
-                    + wave2 * h * 0.052
-                    + wave3 * h * 0.018
-                    - fft * h * 0.095 * (0.75 + bass * 0.45)
-
-                let pt = CGPoint(x: x, y: y)
-                let dx = zenith.x - x
-                let dy = zenith.y - y
-                let len = max(1, hypot(dx, dy))
-                let dir = CGPoint(x: dx / len, y: dy / len)
-
-                // Height modulated by FFT + travelling geomagnetic shimmer + edge taper
-                let edgeEnv = 0.35 + 0.65 * pow(sin(u * .pi), 0.45)
-                let shimmer = 0.65 + 0.35 * sin(u * 17.0 + t * 1.65 + c.phase)
-                let localH = c.rayH * edgeEnv * (0.48 + fft * 0.85 + beat * 0.20) * shimmer
-
-                basePts.append(pt)
-                dirs.append(dir)
-                heights.append(localH)
-                energies.append(fft)
-            }
-
-            // 1. Continuous Volumetric Silk Ribbon: 14 stacked seamless altitude bands (ZERO vertical seams!)
-            for b in 0..<altBands {
-                let v0 = pow(CGFloat(b) / CGFloat(altBands), 1.45)
-                let v1 = pow(CGFloat(b + 1) / CGFloat(altBands), 1.45)
-                let vMid = (v0 + v1) * 0.5
-
-                let poly = CGMutablePath()
-                // Bottom edge of this altitude slice
-                for i in 0..<segs {
-                    let h0 = heights[i] * v0
-                    let p = CGPoint(x: basePts[i].x + dirs[i].x * h0, y: basePts[i].y + dirs[i].y * h0)
-                    if i == 0 { poly.move(to: p) } else { poly.addLine(to: p) }
-                }
-                // Top edge of this altitude slice (reversed)
-                for i in stride(from: segs - 1, through: 0, by: -1) {
-                    let h1 = heights[i] * v1
-                    let p = CGPoint(x: basePts[i].x + dirs[i].x * h1, y: basePts[i].y + dirs[i].y * h1)
-                    poly.addLine(to: p)
-                }
-                poly.closeSubpath()
-
-                // Physical altitude emission color: nitrogen pink/accent fringe at very bottom -> bright oxygen body -> ethereal upper mist
-                let col: NSColor
-                if vMid < 0.08 && bass > 0.25 {
-                    col = lerpColor(pal.c3, c.botCol, vMid / 0.08)
-                } else if vMid < 0.48 {
-                    col = lerpColor(c.botCol, c.midCol, (vMid - 0.08) / 0.40)
-                } else {
-                    col = lerpColor(c.midCol, c.topCol, (vMid - 0.48) / 0.52)
-                }
-
-                // Brightest near the lower ionization edge (v ≈ 0.06..0.20), softly dissolving into the upper sky
-                let vertProfile = pow(1.0 - vMid, 1.75) * (0.45 + 0.55 * min(1.0, vMid / 0.09))
-                let bandAlpha = (0.055 + mid * 0.045 + beat * 0.035) * vertProfile * c.alpha
-
-                ctx.setFillColor(col.withAlphaComponent(bandAlpha).cgColor)
-                ctx.addPath(poly)
-                ctx.fillPath()
-            }
-
-            // 2. Soft Zenith-Aligned Magnetic Shimmer Pleats (feathered light shafts dancing inside the curtain)
-            for i in stride(from: 2, to: segs - 2, by: 2) {
-                let u = CGFloat(i) / CGFloat(segs - 1)
-                let shimmerWave = sin(u * 26.0 - t * 2.1 + c.phase) * 0.5 + 0.5
-                let e = energies[i]
-                let strength = shimmerWave * (0.35 + e * 0.95 + treble * 0.35)
-                guard strength > 0.32 else { continue }
-
-                let p0 = basePts[i]
-                let shaftLen = heights[i] * (0.42 + strength * 0.46)
-                let p1 = CGPoint(x: p0.x + dirs[i].x * shaftLen, y: p0.y + dirs[i].y * shaftLen)
-                let shaftCol = lerpColor(c.botCol, c.midCol, 0.35)
-                let a = (strength - 0.30) * 0.085 * c.alpha
-
-                // Wide feathery atmospheric shaft
-                ctx.setStrokeColor(shaftCol.withAlphaComponent(a).cgColor)
-                ctx.setLineWidth(26.0 + e * 22.0)
-                ctx.beginPath()
-                ctx.move(to: p0)
-                ctx.addLine(to: p1)
-                ctx.strokePath()
-
-                // Softer inner luminous ray
-                let pMid = CGPoint(x: p0.x + dirs[i].x * shaftLen * 0.55, y: p0.y + dirs[i].y * shaftLen * 0.55)
-                ctx.setStrokeColor(c.botCol.withAlphaComponent(a * 1.35).cgColor)
-                ctx.setLineWidth(8.0 + e * 8.0)
-                ctx.beginPath()
-                ctx.move(to: p0)
-                ctx.addLine(to: pMid)
-                ctx.strokePath()
-            }
-
-            // 3. Soft Diffused Lower Ionization Rim (NO harsh 1px polyline)
-            let rimPath = CGMutablePath()
-            rimPath.move(to: basePts[0])
-            for i in 1..<(segs - 1) {
-                let midPt = CGPoint(x: (basePts[i].x + basePts[i + 1].x) * 0.5, y: (basePts[i].y + basePts[i + 1].y) * 0.5)
-                rimPath.addQuadCurve(to: midPt, control: basePts[i])
-            }
-            if let last = basePts.last { rimPath.addLine(to: last) }
-
-            ctx.setStrokeColor(c.botCol.withAlphaComponent((0.10 + beat * 0.08) * c.alpha).cgColor)
-            ctx.setLineWidth(22.0)
-            ctx.addPath(rimPath)
-            ctx.strokePath()
-
-            ctx.setStrokeColor(c.botCol.withAlphaComponent((0.22 + beat * 0.14) * c.alpha).cgColor)
-            ctx.setLineWidth(7.5)
-            ctx.addPath(rimPath)
-            ctx.strokePath()
-
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent((0.18 + treble * 0.22) * c.alpha).cgColor)
-            ctx.setLineWidth(2.2)
-            ctx.addPath(rimPath)
-            ctx.strokePath()
-        }
-
-        ctx.restoreGState()
-    }
-
-    private func updateVortexHistory(dt: CGFloat) {
-        vortexAccum += dt
-        guard vortexAccum >= 0.044 || vortexHistory.isEmpty else { return }
-        vortexAccum = 0
-        let sampleCount = 72
-        var ring = [CGFloat](repeating: 0, count: sampleCount)
-        for i in 0..<sampleCount {
-            let sym = i <= sampleCount / 2 ? i : sampleCount - i
-            let bIdx = min(barCount - 1, Int(CGFloat(sym) / CGFloat(sampleCount / 2) * CGFloat(barCount - 1) * 0.8))
-            ring[i] = smooth[bIdx]
-        }
-        vortexHistory.insert(ring, at: 0)
-        if vortexHistory.count > 22 {
-            vortexHistory.removeLast()
-        }
-    }
-
-    /// 7. 回声光环 — 3D Depth-Echo Acoustic Vortex Rings Rushing Toward Viewer
-    private func drawVortex(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        guard !vortexHistory.isEmpty else { return }
+    private func drawSubwoofer(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
         let cx = w * 0.5
         let cy = h * 0.5
         let minDim = min(w, h)
         let t = CGFloat(currentTime)
-        let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
-        let total = vortexHistory.count
+        let bass = swBassSmooth
+        let glowBoost = max(0.35, CGFloat(cfg.bassGlow))
+        let wingMode = cfg.subwooferWingMode
+        let cs = CGColorSpaceCreateDeviceRGB()
+
+        // Match v9 proportions exactly!
+        let pulse = 1.0 + bass * 0.038
+        let outerR = minDim * 0.455 * pulse
+        let innerR = outerR * 0.69
+        let capR = innerR * 0.56
+
+        // Subtle tinted dark tone matching v9's moody obsidian green/theme shadow
+        let c1r = pal.c1.usingColorSpace(.sRGB)?.redComponent ?? 0.2
+        let c1g = pal.c1.usingColorSpace(.sRGB)?.greenComponent ?? 0.9
+        let c1b = pal.c1.usingColorSpace(.sRGB)?.blueComponent ?? 0.6
+
+        ctx.saveGState()
+        ctx.translateBy(x: cx, y: cy)
+
+        // 1. Unified single-layer smooth polar wave (EXACT v9: hugs inside donut; overflows softly only on big drops)
+        let wavePath = buildSubwooferWingPath(innerR: innerR, outerR: outerR, wingMode: wingMode, time: t)
+        let wingActive = wingMode == .classic ? bass : min(1.0, max(0.0, (swBurst - 0.35) / 1.35))
+
+        if wingActive > 0.58 {
+            let outAlpha = min(1.0, (wingActive - 0.54) / 0.46)
+            ctx.saveGState()
+            ctx.setShadow(offset: .zero, blur: (22.0 + bass * 18.0) * glowBoost, color: pal.c1.withAlphaComponent(0.75 * outAlpha).cgColor)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.addPath(wavePath)
+            ctx.clip()
+            let ogCols: [CGColor] = [
+                pal.c1.withAlphaComponent(0.95 * outAlpha).cgColor,
+                pal.c2.withAlphaComponent(0.92 * outAlpha).cgColor
+            ]
+            if let og = CGGradient(colorsSpace: cs, colors: ogCols as CFArray, locations: [0.0, 1.0]) {
+                ctx.drawLinearGradient(og, start: CGPoint(x: -outerR * 1.15, y: 0), end: CGPoint(x: outerR * 1.15, y: 0), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            }
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }
+
+        // 2. Clean dark translucent subwoofer donut body (EXACT v9 dark sculpted surround!)
+        let donutPath = CGMutablePath()
+        donutPath.addEllipse(in: CGRect(x: -outerR, y: -outerR, width: outerR * 2, height: outerR * 2))
+        donutPath.addEllipse(in: CGRect(x: -innerR, y: -innerR, width: innerR * 2, height: innerR * 2))
+
+        ctx.saveGState()
+        ctx.addPath(donutPath)
+        ctx.clip(using: .evenOdd)
+
+        let donutCols: [CGColor] = [
+            NSColor(srgbRed: c1r * 0.02, green: c1g * 0.025, blue: c1b * 0.02, alpha: 0.94).cgColor,
+            NSColor(srgbRed: c1r * 0.04, green: c1g * 0.055, blue: c1b * 0.04, alpha: 0.94).cgColor,
+            NSColor(srgbRed: c1r * 0.09, green: c1g * 0.11, blue: c1b * 0.085, alpha: 0.92).cgColor,
+            NSColor(srgbRed: c1r * 0.03, green: c1g * 0.04, blue: c1b * 0.03, alpha: 0.95).cgColor,
+            NSColor(srgbRed: 0.004, green: 0.008, blue: 0.008, alpha: 0.96).cgColor
+        ]
+        if let dg = CGGradient(colorsSpace: cs, colors: donutCols as CFArray, locations: [0.0, 0.25, 0.58, 0.85, 1.0]) {
+            ctx.drawRadialGradient(dg, startCenter: .zero, startRadius: innerR, endCenter: .zero, endRadius: outerR, options: [])
+        }
+
+        // 2b. EXACT v9 embedded crescent glow right along innerR inside the dark donut!
+        ctx.saveGState()
+        ctx.setBlendMode(.plusLighter)
+        ctx.setShadow(offset: .zero, blur: (18.0 + bass * 16.0) * glowBoost, color: pal.c1.withAlphaComponent(0.68).cgColor)
+        ctx.setAlpha(0.72 + bass * 0.28)
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        ctx.addPath(wavePath)
+        ctx.clip()
+        let embCols: [CGColor] = [
+            pal.c1.withAlphaComponent(0.92).cgColor,
+            pal.c1.withAlphaComponent(0.78).cgColor,
+            pal.c2.withAlphaComponent(0.78).cgColor,
+            pal.c2.withAlphaComponent(0.92).cgColor
+        ]
+        if let eg = CGGradient(colorsSpace: cs, colors: embCols as CFArray, locations: [0.0, 0.44, 0.56, 1.0]) {
+            ctx.drawLinearGradient(eg, start: CGPoint(x: -outerR, y: 0), end: CGPoint(x: outerR, y: 0), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        }
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
+
+        // Smooth radial dark vignette toward outer edge of the donut
+        let shadeCols: [CGColor] = [
+            NSColor.clear.cgColor,
+            NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.16).cgColor,
+            NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.58).cgColor,
+            NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.88).cgColor
+        ]
+        if let sg = CGGradient(colorsSpace: cs, colors: shadeCols as CFArray, locations: [0.0, 0.55, 0.86, 1.0]) {
+            ctx.drawRadialGradient(sg, startCenter: .zero, startRadius: innerR * 0.98, endCenter: .zero, endRadius: outerR, options: [])
+        }
+        ctx.restoreGState()
+
+        // Razor-subtle outer bezel hairline (exact v9)
+        ctx.saveGState()
+        ctx.setStrokeColor(pal.c1.withAlphaComponent(0.14 + bass * 0.14).cgColor)
+        ctx.setLineWidth(max(1.0, minDim * 0.0028))
+        ctx.strokeEllipse(in: CGRect(x: -outerR + 0.8, y: -outerR + 0.8, width: (outerR - 0.8) * 2, height: (outerR - 0.8) * 2))
+        ctx.restoreGState()
+
+        // 3. EXACT v9 DEEP DARK SPEAKER CONE (clipped inside innerR)
+        ctx.saveGState()
+        ctx.addEllipse(in: CGRect(x: -innerR, y: -innerR, width: innerR * 2, height: innerR * 2))
+        ctx.clip()
+
+        let coneCols: [CGColor] = [
+            pal.c1.withAlphaComponent(0.10 + bass * 0.12).cgColor,
+            NSColor(srgbRed: 0.008, green: 0.025, blue: 0.018, alpha: 0.78).cgColor,
+            NSColor(srgbRed: 0.004, green: 0.012, blue: 0.010, alpha: 0.94).cgColor
+        ]
+        if let cg = CGGradient(colorsSpace: cs, colors: coneCols as CFArray, locations: [0.0, 0.55, 1.0]) {
+            ctx.drawRadialGradient(cg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: innerR, options: [.drawsBeforeStartLocation])
+        }
+
+        // 3b. Inner dust-cap dome (dark moody center with crisp thin outline, exact v9!)
+        let capCols: [CGColor] = [
+            pal.c1.withAlphaComponent(0.22 + bass * 0.14).cgColor,
+            NSColor(srgbRed: 0.006, green: 0.024, blue: 0.016, alpha: 0.65).cgColor,
+            NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.82).cgColor
+        ]
+        if let dg = CGGradient(colorsSpace: cs, colors: capCols as CFArray, locations: [0.0, 0.72, 1.0]) {
+            ctx.saveGState()
+            ctx.addEllipse(in: CGRect(x: -capR, y: -capR, width: capR * 2, height: capR * 2))
+            ctx.clip()
+            ctx.drawRadialGradient(dg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: capR, options: [.drawsBeforeStartLocation])
+            ctx.restoreGState()
+        }
+        ctx.setStrokeColor(pal.c1.withAlphaComponent(0.22 + bass * 0.18).cgColor)
+        ctx.setLineWidth(max(0.9, minDim * 0.0020))
+        ctx.strokeEllipse(in: CGRect(x: -capR, y: -capR, width: capR * 2, height: capR * 2))
+
+        // 3c. RAZOR-SHARP DOUBLE-LAYER LIQUID RIPPLE (exact quadratic spline sampling — ZERO blur/offset!)
+        let segs = swHalfBins * 2
+        let maxDepth = innerR * 0.38
+        var echoPts: [CGPoint] = []
+        var mainPts: [CGPoint] = []
+        echoPts.reserveCapacity(segs)
+        mainPts.reserveCapacity(segs)
+        for i in 0..<segs {
+            let isRight = i < swHalfBins
+            let bIdx = isRight ? i : (segs - 1 - i)
+            let ang = .pi * 0.5 - CGFloat(i) / CGFloat(segs) * .pi * 2
+            let rEcho = max(capR * 0.28, innerR - 1.8 - swEcho[bIdx] * maxDepth * 1.16)
+            let rMain = max(capR * 0.28, innerR - 1.8 - swRipple[bIdx] * maxDepth)
+            echoPts.append(CGPoint(x: cos(ang) * rEcho, y: sin(ang) * rEcho))
+            mainPts.append(CGPoint(x: cos(ang) * rMain, y: sin(ang) * rMain))
+        }
+
+        let mainSampled = sampleSmoothClosedLoop(mainPts, substeps: 4)
+        let echoSampled = sampleSmoothClosedLoop(echoPts, substeps: 3)
+
+        // Subtle tinted water-film meniscus between innerR and main curve
+        let bandPath = CGMutablePath()
+        bandPath.addEllipse(in: CGRect(x: -(innerR + 1), y: -(innerR + 1), width: (innerR + 1) * 2, height: (innerR + 1) * 2))
+        bandPath.addPath(mainSampled.path)
+        ctx.setFillColor(pal.c1.withAlphaComponent(0.11 + bass * 0.08).cgColor)
+        ctx.addPath(bandPath)
+        ctx.fillPath(using: .evenOdd)
+
+        // Delayed fainter cyan/accent echo curve + crisp dots
+        ctx.saveGState()
+        ctx.setBlendMode(.plusLighter)
+        ctx.setStrokeColor(pal.c2.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(max(1.0, minDim * 0.0020))
+        ctx.addPath(echoSampled.path)
+        ctx.strokePath()
+        drawSubwooferDottedLoop(ctx, pts: echoSampled.samples, dotStep: max(4.2, minDim * 0.0095), dotR: max(0.95, minDim * 0.0018), innerR: innerR, alphaScale: 0.48, color: pal.c2)
+        ctx.restoreGState()
+
+        // Primary razor-sharp hairline + gleaming white pearls traced EXACTLY along the same spline
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.56).cgColor)
+        ctx.setLineWidth(max(1.1, minDim * 0.0022))
+        ctx.addPath(mainSampled.path)
+        ctx.strokePath()
+        drawSubwooferDottedLoop(ctx, pts: mainSampled.samples, dotStep: max(3.4, minDim * 0.0072), dotR: max(1.15, minDim * 0.0022), innerR: innerR, alphaScale: 1.0, color: .white)
+        ctx.restoreGState()
 
         ctx.saveGState()
         ctx.setBlendMode(.plusLighter)
 
-        // Draw deepest (newest) to closest (oldest) so echoes expand outward in 3D space
-        for rIdx in 0..<total {
-            let ring = vortexHistory[rIdx]
-            let z = CGFloat(rIdx) / CGFloat(max(1, total - 1)) // 0 = deep center, 1 = foreground edge
-            let persp = pow(z, 1.55)
-            let baseR = minDim * (0.045 + persp * 0.52) * (1.0 + beat * 0.04)
-            let rot = t * 0.25 + z * 1.45
-            let col = paletteColor(pal, z)
+        // Crisp pure-white 4-point diamond stars inside speaker cone (exact v9!)
+        for s in swInnerStars {
+            let tw = 0.38 + 0.62 * (0.5 + 0.5 * sin(t * s.speed + s.phase))
+            let sx = (s.x - 0.5) * innerR * 1.72
+            let sy = (s.y - 0.5) * innerR * 1.72
+            let sz = s.size * 0.92
+            let twW = max(0.75, sz * 0.14)
+            let sp = CGMutablePath()
+            sp.move(to: CGPoint(x: sx, y: sy - sz))
+            sp.addLine(to: CGPoint(x: sx + twW, y: sy - twW))
+            sp.addLine(to: CGPoint(x: sx + sz, y: sy))
+            sp.addLine(to: CGPoint(x: sx + twW, y: sy + twW))
+            sp.addLine(to: CGPoint(x: sx, y: sy + sz))
+            sp.addLine(to: CGPoint(x: sx - twW, y: sy + twW))
+            sp.addLine(to: CGPoint(x: sx - sz, y: sy))
+            sp.addLine(to: CGPoint(x: sx - twW, y: sy - twW))
+            sp.closeSubpath()
+            ctx.setFillColor(NSColor.white.withAlphaComponent(tw * 0.92).cgColor)
+            ctx.addPath(sp)
+            ctx.fillPath()
+        }
+        ctx.restoreGState()
 
-            // Fade in cleanly from the abyss, stay vivid in mid-field, fade out before screen edge
-            let edgeFade = z < 0.12 ? (z / 0.12) : (z > 0.80 ? max(0, (1.0 - z) / 0.20) : 1.0)
-            let alpha = (0.20 + 0.75 * edgeFade)
+        ctx.restoreGState() // end inner cone clip
 
-            let segs = ring.count
-            var pts = [CGPoint]()
-            pts.reserveCapacity(segs)
-            for i in 0..<segs {
-                let theta = CGFloat(i) / CGFloat(segs) * .pi * 2 + rot
-                let amp = ring[i] * minDim * (0.018 + persp * 0.095)
-                let r = baseR + amp
-                pts.append(CGPoint(x: cx + cos(theta) * r, y: cy + sin(theta) * r))
-            }
+        // 4. EXACT v9 RAZOR-THIN SPLIT-COLOR NEON INNER RIM (left c1, right c2 — sleek, NOT chunky!)
+        ctx.saveGState()
+        ctx.setBlendMode(.plusLighter)
+        for isRight in [false, true] {
+            let startA: CGFloat = isRight ? -.pi * 0.5 : .pi * 0.5
+            let endA: CGFloat = isRight ? .pi * 0.5 : .pi * 1.5
+            let col = isRight ? pal.c2 : pal.c1
 
-            let path = CGMutablePath()
-            let firstMid = CGPoint(x: (pts[segs - 1].x + pts[0].x) * 0.5, y: (pts[segs - 1].y + pts[0].y) * 0.5)
-            path.move(to: firstMid)
-            for i in 0..<segs {
-                let next = pts[(i + 1) % segs]
-                let midPt = CGPoint(x: (pts[i].x + next.x) * 0.5, y: (pts[i].y + next.y) * 0.5)
-                path.addQuadCurve(to: midPt, control: pts[i])
-            }
-            path.closeSubpath()
-
-            // Wide depth halo
-            ctx.setStrokeColor(col.withAlphaComponent(alpha * 0.24).cgColor)
-            ctx.setLineWidth(2.8 + persp * 5.0)
-            ctx.addPath(path)
+            ctx.setStrokeColor(col.withAlphaComponent((0.20 + bass * 0.16) * glowBoost).cgColor)
+            ctx.setLineWidth(max(5.0, minDim * 0.018) * (0.85 + bass * 0.35))
+            ctx.beginPath()
+            ctx.addArc(center: .zero, radius: innerR, startAngle: startA, endAngle: endA, clockwise: false)
             ctx.strokePath()
 
-            // Crisp luminous echo ring
-            ctx.setStrokeColor((rIdx == 0 ? NSColor.white : col).withAlphaComponent(alpha).cgColor)
-            ctx.setLineWidth(0.9 + persp * 1.5)
-            ctx.addPath(path)
+            ctx.setStrokeColor(col.withAlphaComponent(0.95).cgColor)
+            ctx.setLineWidth(max(1.6, minDim * 0.0044))
+            ctx.beginPath()
+            ctx.addArc(center: .zero, radius: innerR, startAngle: startA, endAngle: endA, clockwise: false)
+            ctx.strokePath()
+
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.45 + bass * 0.25).cgColor)
+            ctx.setLineWidth(max(0.7, minDim * 0.0014))
+            ctx.beginPath()
+            ctx.addArc(center: .zero, radius: innerR, startAngle: startA, endAngle: endA, clockwise: false)
             ctx.strokePath()
         }
         ctx.restoreGState()
+        ctx.restoreGState() // end translate(cx, cy)
     }
 
     // MARK: - 7 Native Lyric Engines
@@ -1900,7 +1171,7 @@ final class VisualizerOverlayView: NSView {
     }
 
     private func drawLyrics(_ ctx: CGContext, w: CGFloat, h: CGFloat, cfg: AuraConfig, pal: PaletteColors) {
-        let centeredVisual = (cfg.style == .radial || cfg.style == .ferrofluid || cfg.style == .cymatics || cfg.style == .vortex)
+        let centeredVisual = (cfg.style == .radial || cfg.style == .subwoofer)
         let baseY = centeredVisual ? h * 0.80 : h * 0.22
         let beat = CGFloat(snap.beat) * CGFloat(cfg.bassGlow)
 
