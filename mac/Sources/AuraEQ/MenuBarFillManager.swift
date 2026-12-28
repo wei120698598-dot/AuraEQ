@@ -23,6 +23,9 @@ final class MenuBarFillManager {
 
     func start() {
         guard overlay == nil else { return }
+        // macOS 26+ already renders the desktop wallpaper through a transparent menu bar;
+        // the SkyLight sublevel overlay is only needed on macOS 15 and earlier.
+        if #available(macOS 26, *) { return }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
 
