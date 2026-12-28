@@ -250,10 +250,15 @@ private extension HexDeskWebView {
           }
         };
 
-        function updateAudioEnvelope(time) {
+        function followExp(current, target, tauUp, tauDown, dt) {
+          const k = 1 - Math.exp(-dt / (target > current ? tauUp : tauDown));
+          return current + (target - current) * k;
+        }
+
+        function updateAudioEnvelope(time, dt) {
           const activeFade = state.live.activeFade;
           const targetIdleMix = Math.max(0, Math.min(1, 1 - activeFade));
-          state.idleMix += (targetIdleMix - state.idleMix) * 0.08;
+          state.idleMix = followExp(state.idleMix, targetIdleMix, 0.18, 0.18, dt);
 
           const bands = state.audio.bands;
           const halfSpan = Math.min(state.width, state.height) * 0.55;
@@ -275,14 +280,14 @@ private extension HexDeskWebView {
           }
 
           if (activeFade < 0.02) {
-            for (let i = 0; i < bands.length; i++) bands[i] *= 0.85;
-            for (let z = 0; z < drumZones.length; z++) drumZones[z].level *= 0.85;
+            const decay = Math.exp(-dt / 0.10);
+            for (let i = 0; i < bands.length; i++) bands[i] *= decay;
+            for (let z = 0; z < drumZones.length; z++) drumZones[z].level *= decay;
           } else {
             const b48 = state.live.bands48;
             const s = state.sensitivity;
             const targetBreath = Math.min(1, (state.live.bass * 0.65 + state.live.mid * 0.45) * activeFade * s);
-            const breathRate = targetBreath > state.audio.glowBreath ? 0.32 : 0.10;
-            state.audio.glowBreath += (targetBreath - state.audio.glowBreath) * breathRate;
+            state.audio.glowBreath = followExp(state.audio.glowBreath, targetBreath, 0.035, 0.10, dt);
 
             for (let z = 0; z < drumZones.length; z++) {
               const zone = drumZones[z];
@@ -291,8 +296,7 @@ private extension HexDeskWebView {
               for (let b = zone.binStart; b < zone.binEnd; b++) sum += b48[b] || 0;
               const raw = (sum / count) * s;
               const boosted = Math.pow(Math.min(1, raw * (zone.isCenter ? 1.2 : 1.4)), 1.35) * activeFade;
-              const rate = boosted > zone.level ? 0.42 : 0.13;
-              zone.level += (boosted - zone.level) * rate;
+              zone.level = followExp(zone.level, boosted, 0.010, 0.022, dt);
 
               if (boosted > 0.72 && (!zone._lastWave || time - zone._lastWave > 0.34)) {
                 zone._lastWave = time;
@@ -300,22 +304,21 @@ private extension HexDeskWebView {
               }
             }
             const targetBass = drumZones[0].level;
-            const bassRate = targetBass > state.audio.bass ? 0.38 : 0.11;
-            state.audio.bass += (targetBass - state.audio.bass) * bassRate;
+            state.audio.bass = followExp(state.audio.bass, targetBass, 0.016, 0.035, dt);
 
             for (let i = 0; i < bands.length; i++) {
               const binA = b48[i * 2] || 0;
               const binB = b48[i * 2 + 1] || 0;
               const raw = Math.max(binA, binB) * s;
               const boosted = Math.pow(Math.max(0, raw - 0.10) / 0.90, 1.35) * activeFade;
-              bands[i] = boosted > bands[i] ? bands[i] + (boosted - bands[i]) * 0.55 : bands[i] * 0.86;
+              bands[i] = followExp(bands[i], boosted, 0.008, 0.018, dt);
             }
           }
 
           for (let i = state.audio.shockwaves.length - 1; i >= 0; i--) {
             const sw = state.audio.shockwaves[i];
-            sw.radius += 440 * 0.016;
-            sw.alpha *= 0.94;
+            sw.radius += 440 * dt;
+            sw.alpha *= Math.exp(-dt / 0.25);
             if (sw.alpha < 0.02) state.audio.shockwaves.splice(i, 1);
           }
         }
@@ -585,12 +588,15 @@ private extension HexDeskWebView {
           HEX_VERTS.push({ cos: Math.cos(a), sin: Math.sin(a) });
         }
 
+        let lastRenderTime = 0;
         function render(now) {
           const time = now * 0.001;
+          const dt = lastRenderTime ? Math.min(0.05, Math.max(0.001, time - lastRenderTime)) : 0.016;
+          lastRenderTime = time;
           const theme = getActiveTheme(time);
           const idleW = getIdleWeights(time);
 
-          updateAudioEnvelope(time);
+          updateAudioEnvelope(time, dt);
 
           ctx.fillStyle = theme.bgBase;
           ctx.fillRect(0, 0, state.width, state.height);
@@ -662,8 +668,7 @@ private extension HexDeskWebView {
                 if (pop > targetBounce) targetBounce = pop;
               }
             }
-            const bRate = targetBounce > tile.bounce ? 0.55 : 0.12;
-            tile.bounce += (targetBounce - tile.bounce) * bRate;
+            tile.bounce = followExp(tile.bounce, targetBounce, 0.010, 0.024, dt);
             if (tile.bounce > 0.005) anyPop = true;
           }
 
