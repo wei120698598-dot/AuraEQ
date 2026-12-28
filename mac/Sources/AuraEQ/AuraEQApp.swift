@@ -43,6 +43,7 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         }
         setupStatusBarAndPopover()
         DesktopWallpaperManager.shared.start()
+        MenuBarFillManager.shared.start()
         if ConfigStore.shared.config.enabled {
             AudioTapEngine.shared.start()
         }
@@ -163,6 +164,7 @@ final class AuraEQApp: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             QQMusicService.shared.savePlaybackState()
         }
+        MenuBarFillManager.shared.stop()
         AudioTapEngine.shared.stop()
     }
 

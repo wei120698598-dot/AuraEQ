@@ -43,9 +43,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.2.3</string>
+    <string>2.2.4</string>
     <key>CFBundleVersion</key>
-    <string>223</string>
+    <string>224</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
     <key>LSUIElement</key>
@@ -62,11 +62,22 @@ PLIST
 # so macOS TCC remembers System Audio Capture permission across launches and rebuilds.
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 SIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
+LOCAL_SIGN_KEYCHAIN="$HOME/Library/Keychains/AuraEQ-signing.keychain-db"
 if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-    | awk '/Developer ID Application|Apple Development/ {print $2; exit}')
+  if [ -f "$LOCAL_SIGN_KEYCHAIN" ]; then
+    # Stable local identity keeps macOS TCC grants (System Audio Capture / Accessibility)
+    # valid across rebuilds, unlike ad-hoc signing whose cdhash changes on every build.
+    SIGN_IDENTITY="AuraEQ Local Signing"
+    SIGN_KEYCHAIN="$LOCAL_SIGN_KEYCHAIN"
+  else
+    SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+      | awk '/Developer ID Application|Apple Development/ {print $2; exit}')
+  fi
 fi
 if [ -n "$SIGN_IDENTITY" ]; then
+  if [ -n "$SIGN_KEYCHAIN" ] && [ -f "$SIGN_KEYCHAIN" ]; then
+    security unlock-keychain -p "" "$SIGN_KEYCHAIN" 2>/dev/null || true
+  fi
   echo "Signing app bundle with identity: $SIGN_IDENTITY"
   if [ -n "$SIGN_KEYCHAIN" ]; then
     codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --identifier "com.auraeq.desktop" "$APP_BUNDLE"

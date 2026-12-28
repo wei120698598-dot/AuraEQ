@@ -131,6 +131,36 @@ final class DesktopWallpaperManager {
 
     // MARK: - Display Rig & Per-Space Shell Management
 
+    /// Active desktop shell for a screen index (nil when disabled or on a fullscreen App Space).
+    func activeShellWindow(for screenIndex: Int) -> NSWindow? {
+        guard screenIndex < rigs.count else { return nil }
+        let rig = rigs[screenIndex]
+        return rig.metalView.isPaused ? nil : rig.activeShell
+    }
+
+    /// Captures the top `barHeight` points of the live wallpaper from AuraEQ's own renderer.
+    /// No ScreenCaptureKit / Screen Recording permission needed.
+    func captureTopStrip(barHeight: CGFloat, scale: CGFloat, _ completion: @escaping (CGImage?) -> Void) {
+        guard let rig = rigs.first, !rig.metalView.isPaused, let shell = rig.activeShell else {
+            completion(nil)
+            return
+        }
+        let preset = ConfigStore.shared.config.wallpaperPreset
+        if preset == .transparent {
+            completion(nil)
+            return
+        }
+        if preset == .hexDesk {
+            rig.hexDeskWebView.captureTopStrip(heightPixels: max(1, Int((barHeight * scale).rounded())), completion)
+            return
+        }
+        rig.metalView.captureNextFrame(maxWidth: 960) { img in
+            let ratio = CGFloat(img.width) / max(1, shell.frame.width)
+            let stripH = max(1, min(img.height, Int((barHeight * ratio).rounded())))
+            completion(img.cropping(to: CGRect(x: 0, y: 0, width: img.width, height: stripH)))
+        }
+    }
+
     private func desktopLevel() -> NSWindow.Level {
         NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
     }

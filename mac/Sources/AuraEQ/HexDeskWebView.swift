@@ -80,6 +80,33 @@ final class HexDeskWebView: NSView {
         )
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
+
+    /// Exports only the top strip of the live canvas for the menu-bar mirror.
+    /// Uses the view's own canvas — no screen capture permission required.
+    func captureTopStrip(heightPixels: Int, _ completion: @escaping (CGImage?) -> Void) {
+        guard isLoaded else { completion(nil); return }
+        let js = """
+        (() => {
+          const c = document.getElementById('desk-canvas');
+          if (!c || !c.width || !c.height) return '';
+          const h = Math.min(\(heightPixels), c.height);
+          const out = document.createElement('canvas');
+          out.width = c.width; out.height = h;
+          out.getContext('2d').drawImage(c, 0, 0, c.width, h, 0, 0, c.width, h);
+          return out.toDataURL('image/png');
+        })()
+        """
+        webView.evaluateJavaScript(js) { result, _ in
+            guard let s = result as? String, let comma = s.firstIndex(of: ","),
+                  let data = Data(base64Encoded: String(s[s.index(after: comma)...])),
+                  let src = CGImageSourceCreateWithData(data as CFData, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                completion(nil)
+                return
+            }
+            completion(img)
+        }
+    }
 }
 
 extension HexDeskWebView: WKNavigationDelegate {
