@@ -335,6 +335,13 @@ private extension HexDeskWebView {
           const minRow = Math.floor(-halfSpan / vert) - 1;
           const maxRow = Math.ceil(halfSpan / vert) + 1;
 
+          const rLocal = Math.max(8, R - state.seamGap * 0.55);
+          const verts = [];
+          for (let i = 0; i < 6; i++) {
+            const a = (Math.PI / 180) * (60 * i - 30);
+            verts.push({ x: Math.cos(a) * rLocal, y: Math.sin(a) * rLocal });
+          }
+
           const tiles = [];
           for (let row = minRow; row <= maxRow; row++) {
             const cy = row * vert;
@@ -345,13 +352,20 @@ private extension HexDeskWebView {
               const rnd = hash2D(col, row);
               const rnd2 = hash2D(col + 19, row - 7);
               const rnd3 = hash2D(col - 31, row + 13);
+              const basePts = new Float32Array(12);
+              for (let k = 0; k < 6; k++) {
+                basePts[k * 2] = cx + verts[k].x;
+                basePts[k * 2 + 1] = cy + verts[k].y;
+              }
               tiles.push({
                 col, row, cx, cy,
                 tone: (rnd - 0.5) * 6,
                 phase: rnd2 * Math.PI * 2,
                 bandIndex: Math.floor(rnd3 * 24),
                 gateOffset: (rnd - 0.5) * 0.30,
+                popGain: 0.55 + rnd2 * 0.70,
                 bounce: 0,
+                basePts,
                 pts: new Float32Array(24)
               });
             }
@@ -369,40 +383,11 @@ private extension HexDeskWebView {
           buildGrid();
         }
 
-        const MAX_DOME_HEIGHT = 155;
+        const MAX_TILE_POP = 96;
         const CAM_Z = 720;
 
-        function getSurfaceHeight(x, y) {
-          let h = 0;
-          const drumMul = state.drumStrength;
-          for (let z = 0; z < drumZones.length; z++) {
-            const zone = drumZones[z];
-            const lvl = zone.level * zone.strength * drumMul;
-            if (lvl < 0.008) continue;
-            const dx = x - zone.x, dy = y - zone.y;
-            const d2 = dx * dx + dy * dy;
-            if (d2 > zone.r2 * 1.65) continue;
-            h += Math.exp((-d2 / zone.r2) * 2.8) * lvl * MAX_DOME_HEIGHT;
-          }
-          return Math.min(h, 240);
-        }
-
-        function getSurfaceHeightAndGrad(x, y) {
-          let h = 0, gx = 0, gy = 0;
-          const drumMul = state.drumStrength;
-          for (let z = 0; z < drumZones.length; z++) {
-            const zone = drumZones[z];
-            const lvl = zone.level * zone.strength * drumMul;
-            if (lvl < 0.008) continue;
-            const dx = x - zone.x, dy = y - zone.y;
-            const d2 = dx * dx + dy * dy;
-            if (d2 > zone.r2 * 1.65) continue;
-            const hz = Math.exp((-d2 / zone.r2) * 2.8) * lvl * MAX_DOME_HEIGHT;
-            h += hz;
-            const k = (-5.6 / zone.r2) * hz;
-            gx += k * dx; gy += k * dy;
-          }
-          return { h: Math.min(h, 240), gx, gy };
+        function getPopAmplitude() {
+          return MAX_TILE_POP * Math.max(0.20, Math.min(1.50, state.drumStrength));
         }
 
         function projectPoint(x, y, h) {
@@ -432,7 +417,7 @@ private extension HexDeskWebView {
           return { pulse: w[0], breathe: w[1], sparkle: w[2] };
         }
 
-        function getGlowAt(lx, ly, time, tilePhase, domeNorm, bounce, idleW, sparkleSpot) {
+        function getGlowAt(lx, ly, time, tilePhase, popNorm, bounce, idleW, sparkleSpot) {
           const c = state.pulseContrast;
           const baseFloor = 0.34 - c * 0.32;
           const pulseGain = 0.35 + c * 1.10;
@@ -461,8 +446,8 @@ private extension HexDeskWebView {
 
           let energy = baseFloor + dynamicWave * pulseGain;
 
-          if (state.audio.glowBreath > 0.005 || domeNorm > 0.01) {
-            energy += state.audio.glowBreath * 0.06 + Math.pow(domeNorm, 1.8) * 0.85;
+          if (state.audio.glowBreath > 0.005 || popNorm > 0.01) {
+            energy += state.audio.glowBreath * 0.06 + Math.pow(popNorm, 1.8) * 0.85;
           }
 
           if (state.audio.shockwaves.length > 0) {
@@ -493,6 +478,21 @@ private extension HexDeskWebView {
           return Math.min(energy * state.glowIntensity * 1.3, 1.95);
         }
 
+        function drawTileShadow(tile, theme) {
+          const b = tile.basePts, p = tile.pts;
+          ctx.beginPath();
+          ctx.moveTo(b[0], b[1]);
+          for (let k = 2; k < 12; k += 2) ctx.lineTo(b[k], b[k + 1]);
+          ctx.closePath();
+          ctx.moveTo(p[0], p[1]);
+          for (let k = 2; k < 24; k += 2) ctx.lineTo(p[k], p[k + 1]);
+          ctx.closePath();
+          ctx.fillStyle = theme.isLight
+            ? `rgba(30, 41, 59, ${(0.08 + tile._popNorm * 0.12).toFixed(3)})`
+            : `rgba(0, 0, 0, ${(0.22 + tile._popNorm * 0.22).toFixed(3)})`;
+          ctx.fill();
+        }
+
         function drawTile(tile, theme, lightDirX, lightDirY, lightDirZ) {
           const [gr, gg, gb] = theme.glowRGB;
           const [cr, cg, cb] = theme.coreRGB;
@@ -507,8 +507,8 @@ private extension HexDeskWebView {
           const invLen = 1 / Math.hypot(nx, ny, nz);
           const slopeShade = ((nx * lightDirX + ny * lightDirY + nz * lightDirZ) * invLen - lightDirZ) * 58;
 
-          const domeLift = Math.pow(Math.min(1.25, tile._domeNorm), 1.8) * 12;
-          const lift = tile.tone + slopeShade + domeLift;
+          const popLift = Math.pow(Math.min(1.25, tile._popNorm), 1.4) * 14;
+          const lift = tile.tone + slopeShade + popLift;
 
           // 1. 细腻丝缎径向光泽基底
           const rApprox = state.hexRadius;
@@ -629,7 +629,8 @@ private extension HexDeskWebView {
             };
           }
 
-          const activeHighTiles = [];
+          const popAmp = getPopAmplitude();
+          let anyPop = false;
           for (let i = 0; i < state.tiles.length; i++) {
             const tile = state.tiles[i];
             const gate = Math.max(0.08, Math.min(0.92, state.bounceGate + tile.gateOffset));
@@ -640,57 +641,60 @@ private extension HexDeskWebView {
               if (bandVal > gate) {
                 targetBounce = Math.min(1, (bandVal - gate) / (1 - gate) * 1.15);
               }
+
+              // Bass / drum zones lift individual hexagons with staggered gates,
+              // replacing the old continuous drumhead dome.
+              let zoneHit = 0;
+              for (let z = 0; z < drumZones.length; z++) {
+                const zone = drumZones[z];
+                const lvl = zone.level * zone.strength;
+                if (lvl < 0.04) continue;
+                const dx = tile.cx - zone.x, dy = tile.cy - zone.y;
+                const d2 = dx * dx + dy * dy;
+                const reach = zone.r2 * 0.85;
+                if (d2 > reach) continue;
+                const hit = lvl * (1 - d2 / reach) * (zone.isCenter ? 1.25 : 1.05);
+                if (hit > zoneHit) zoneHit = hit;
+              }
+              const zoneGate = gate + (1.2 - tile.popGain) * 0.22;
+              if (zoneHit > zoneGate) {
+                const pop = Math.min(1, (zoneHit - zoneGate) / (1 - zoneGate) * 1.35);
+                if (pop > targetBounce) targetBounce = pop;
+              }
             }
-            const bRate = targetBounce > tile.bounce ? 0.45 : 0.11;
+            const bRate = targetBounce > tile.bounce ? 0.55 : 0.12;
             tile.bounce += (targetBounce - tile.bounce) * bRate;
-            if (tile.bounce > 0.03) activeHighTiles.push(tile);
+            if (tile.bounce > 0.005) anyPop = true;
           }
 
-          function getTileBulgeAt(x, y) {
-            if (!activeHighTiles.length) return 0;
-            const rBulge2 = (state.hexRadius * 1.35) * (state.hexRadius * 1.35);
-            let h = 0;
-            for (let j = 0; j < activeHighTiles.length; j++) {
-              const ht = activeHighTiles[j];
-              const dx = x - ht.cx, dy = y - ht.cy;
-              const d2 = dx * dx + dy * dy;
-              if (d2 > rBulge2 * 1.6) continue;
-              h += Math.exp((-d2 / rBulge2) * 3.0) * ht.bounce * 46;
-            }
-            return h;
-          }
-
-          const useCurvedBulge = activeAudio || activeHighTiles.length > 0;
           for (let i = 0; i < state.tiles.length; i++) {
             const tile = state.tiles[i];
+            const hTile = tile.bounce * popAmp;
 
-            let hCenter = 0, gx = 0, gy = 0;
-            if (useCurvedBulge) {
-              const hg = activeAudio ? getSurfaceHeightAndGrad(tile.cx, tile.cy) : { h: 0, gx: 0, gy: 0 };
-              hCenter = hg.h + getTileBulgeAt(tile.cx, tile.cy);
-              gx = hg.gx; gy = hg.gy;
-            }
-
-            const projC = projectPoint(tile.cx, tile.cy, hCenter);
+            // Rigid flat hex lifted toward the camera; no per-vertex deformation.
+            const projC = projectPoint(tile.cx, tile.cy, hTile);
             tile._px = projC.x; tile._py = projC.y;
-            tile._hTotal = hCenter;
-            tile._gx = gx; tile._gy = gy;
-            tile._domeNorm = Math.min(1.25, hCenter / MAX_DOME_HEIGHT);
+            tile._hTotal = hTile;
+            tile._gx = tile.cx * 0.00018 * tile.bounce;
+            tile._gy = tile.cy * 0.00018 * tile.bounce;
+            tile._popNorm = Math.min(1.25, hTile / MAX_TILE_POP);
 
             const pts = tile.pts;
             const rLocal = baseTileR;
             for (let k = 0; k < 6; k++) {
               const v1 = HEX_VERTS[k], v2 = HEX_VERTS[(k + 1) % 6];
-              const vx = tile.cx + v1.cos * rLocal, vy = tile.cy + v1.sin * rLocal;
-              const pv = projectPoint(vx, vy, useCurvedBulge ? ((activeAudio ? getSurfaceHeight(vx, vy) : 0) + getTileBulgeAt(vx, vy)) : 0);
+              const pv = projectPoint(tile.cx + v1.cos * rLocal, tile.cy + v1.sin * rLocal, hTile);
               pts[k * 4] = pv.x; pts[k * 4 + 1] = pv.y;
 
-              const mx = tile.cx + (v1.cos + v2.cos) * 0.5 * rLocal, my = tile.cy + (v1.sin + v2.sin) * 0.5 * rLocal;
-              const pm = projectPoint(mx, my, useCurvedBulge ? ((activeAudio ? getSurfaceHeight(mx, my) : 0) + getTileBulgeAt(mx, my)) : 0);
+              const pm = projectPoint(
+                tile.cx + (v1.cos + v2.cos) * 0.5 * rLocal,
+                tile.cy + (v1.sin + v2.sin) * 0.5 * rLocal,
+                hTile
+              );
               pts[k * 4 + 2] = pm.x; pts[k * 4 + 3] = pm.y;
             }
 
-            tile._energy = getGlowAt(tile.cx, tile.cy, time, tile.phase, tile._domeNorm, tile.bounce, idleW, sparkleSpot);
+            tile._energy = getGlowAt(tile.cx, tile.cy, time, tile.phase, tile._popNorm, tile.bounce, idleW, sparkleSpot);
             sortedTiles.push(tile);
           }
 
@@ -704,7 +708,7 @@ private extension HexDeskWebView {
 
             traceCurvedHex(tile.pts);
             ctx.strokeStyle = `rgba(${gr}, ${gg}, ${gb}, ${Math.min(0.68, energy * 0.44).toFixed(3)})`;
-            ctx.lineWidth = state.seamGap + 5.0 + tile._domeNorm * 3.5 + tile.bounce * 4;
+            ctx.lineWidth = state.seamGap + 5.0 + tile._popNorm * 3.5 + tile.bounce * 4;
             ctx.stroke();
 
             ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${Math.min(0.98, energy * 0.72).toFixed(3)})`;
@@ -713,7 +717,12 @@ private extension HexDeskWebView {
           }
           ctx.restore();
 
-          if (useCurvedBulge) sortedTiles.sort((a, b) => a._hTotal - b._hTotal);
+          if (anyPop) {
+            sortedTiles.sort((a, b) => a._hTotal - b._hTotal);
+            for (let i = 0; i < sortedTiles.length; i++) {
+              if (sortedTiles[i]._popNorm > 0.04) drawTileShadow(sortedTiles[i], theme);
+            }
+          }
 
           for (let i = 0; i < sortedTiles.length; i++) {
             drawTile(sortedTiles[i], theme, lightDirX, lightDirY, lightDirZ);
