@@ -22,23 +22,8 @@ enum VisualizerStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum SubwooferWingMode: String, Codable, CaseIterable, Identifiable {
-    case classic, bounce
-    var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .classic: return "经典光翼"
-        case .bounce: return "弹跳光翼"
-        }
-    }
-    init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = SubwooferWingMode(rawValue: raw) ?? .classic
-    }
-}
-
 enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
-    case alpine, amber, aurora, blackhole, prism, tunnel, meshTunnel, bokeh, transparent
+    case alpine, amber, aurora, blackhole, prism, tunnel, meshTunnel, bokeh, hexDesk, transparent
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -50,6 +35,7 @@ enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
         case .tunnel: return "隧道"
         case .meshTunnel: return "网格虫洞"
         case .bokeh: return "星芒散焦"
+        case .hexDesk: return "六边形桌面"
         case .transparent: return "透明"
         }
     }
@@ -63,6 +49,7 @@ enum WallpaperPreset: String, Codable, CaseIterable, Identifiable {
         case .tunnel: return 5
         case .meshTunnel: return 6
         case .bokeh: return 7
+        case .hexDesk: return 8
         case .transparent: return -1
         }
     }
@@ -133,6 +120,8 @@ struct PaletteColors {
                 return PaletteColors(c1: hex(0x22F5FF), c2: hex(0x2563EB), c3: hex(0x818CF8))
             case .bokeh:
                 return PaletteColors(c1: hex(0x20FF8E), c2: hex(0x22B4FF), c3: hex(0x3B82F6))
+            case .hexDesk:
+                return PaletteColors(c1: hex(0x56D6FF), c2: hex(0x22B4FF), c3: hex(0xD0F8FF))
             default:
                 return PaletteColors(c1: hex(0x36F1FF), c2: hex(0x8B7DFF), c3: hex(0xFF4D9E))
             }
@@ -149,17 +138,28 @@ struct PaletteColors {
     }
 }
 
+struct PresetAdjustments: Codable, Equatable {
+    var opacity: Double = 0.0      // -1.0 ... 1.0 (0 = default)
+    var sensitivity: Double = 0.0  // -1.0 ... 1.0 (0 = default)
+    var bassGlow: Double = 0.0     // -1.0 ... 1.0 (0 = default)
+}
+
 struct AuraConfig: Codable, Equatable {
     var enabled: Bool = true
     var style: VisualizerStyle = .bars
-    var subwooferWingMode: SubwooferWingMode = .classic
-    var wallpaperPreset: WallpaperPreset = .alpine
+    var wallpaperPreset: WallpaperPreset = .alpine {
+        didSet { syncEffectiveValues() }
+    }
     var colorTheme: ColorTheme = .auto
     var lyricStyle: LyricStyle = .particle
     var opacity: Double = 0.92
-    var sensitivity: Double = 1.35
+    var sensitivity: Double = 0.54
     var bassGlow: Double = 0.80
     var showLyrics: Bool = true
+    var hexLightMode: Bool = false
+    var presetAdjustments: [String: PresetAdjustments] = [:] {
+        didSet { syncEffectiveValues() }
+    }
     var qqCookie: String = ""
 
     init() {}
@@ -168,15 +168,42 @@ struct AuraConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         style = try c.decodeIfPresent(VisualizerStyle.self, forKey: .style) ?? .bars
-        subwooferWingMode = try c.decodeIfPresent(SubwooferWingMode.self, forKey: .subwooferWingMode) ?? .classic
         wallpaperPreset = try c.decodeIfPresent(WallpaperPreset.self, forKey: .wallpaperPreset) ?? .alpine
         colorTheme = try c.decodeIfPresent(ColorTheme.self, forKey: .colorTheme) ?? .auto
         lyricStyle = try c.decodeIfPresent(LyricStyle.self, forKey: .lyricStyle) ?? .particle
         opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.92
-        sensitivity = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 1.35
+        sensitivity = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 0.54
         bassGlow = try c.decodeIfPresent(Double.self, forKey: .bassGlow) ?? 0.80
         showLyrics = try c.decodeIfPresent(Bool.self, forKey: .showLyrics) ?? true
+        hexLightMode = try c.decodeIfPresent(Bool.self, forKey: .hexLightMode) ?? false
+        presetAdjustments = try c.decodeIfPresent([String: PresetAdjustments].self, forKey: .presetAdjustments) ?? [:]
         qqCookie = try c.decodeIfPresent(String.self, forKey: .qqCookie) ?? ""
+        syncEffectiveValues()
+    }
+
+    func adjustments(for preset: WallpaperPreset) -> PresetAdjustments {
+        presetAdjustments[preset.rawValue] ?? PresetAdjustments()
+    }
+
+    mutating func setAdjustment(_ adj: PresetAdjustments, for preset: WallpaperPreset) {
+        presetAdjustments[preset.rawValue] = adj
+    }
+
+    private mutating func syncEffectiveValues() {
+        let adj = adjustments(for: wallpaperPreset)
+        let isHex = (wallpaperPreset == .hexDesk)
+        opacity = Self.mapOffset(adj.opacity, min: isHex ? 0.25 : 0.20, mid: isHex ? 1.00 : 0.92, max: 1.00)
+        sensitivity = Self.mapOffset(adj.sensitivity, min: 0.12, mid: isHex ? 0.55 : 0.54, max: 1.25)
+        bassGlow = Self.mapOffset(adj.bassGlow, min: isHex ? 0.15 : 0.00, mid: 0.80, max: isHex ? 1.35 : 1.15)
+    }
+
+    static func mapOffset(_ v: Double, min: Double, mid: Double, max: Double) -> Double {
+        let clamped = Swift.max(-1.0, Swift.min(1.0, v))
+        if clamped >= 0 {
+            return mid + (max - mid) * clamped
+        } else {
+            return mid + (mid - min) * clamped
+        }
     }
 }
 

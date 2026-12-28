@@ -1,0 +1,717 @@
+import AppKit
+import WebKit
+
+/// WKWebView hosting the exact v9 Hexagonal Desk Canvas 2D engine,
+/// with Dark/Light appearance switching, 5 color themes (auto 15s cycle + 4 fixed),
+/// 15s idle pulse rotation (pulse -> breathe -> local patch),
+/// 7-zone 3D curved drumhead + single-tile micro-bulge highlight, and clean CNC double-bevel tiles.
+final class HexDeskWebView: NSView {
+    private let webView: WKWebView
+    private var isLoaded = false
+    private var lastPushAt: CFTimeInterval = 0
+    private var lastActive = false
+
+    override init(frame frameRect: NSRect) {
+        let cfg = WKWebViewConfiguration()
+        cfg.suppressesIncrementalRendering = true
+        let wv = WKWebView(frame: NSRect(origin: .zero, size: frameRect.size), configuration: cfg)
+        wv.autoresizingMask = [.width, .height]
+        wv.setValue(false, forKey: "drawsBackground")
+        wv.underPageBackgroundColor = .clear
+        wv.wantsLayer = true
+        wv.layer?.isOpaque = false
+        self.webView = wv
+
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        addSubview(wv)
+        wv.navigationDelegate = self
+        wv.loadHTMLString(Self.htmlSource, baseURL: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not implemented")
+    }
+
+    func update(snapshot: AudioSnapshot, cfg: AuraConfig, now: CFTimeInterval) {
+        let active = cfg.enabled && cfg.wallpaperPreset == .hexDesk
+        if active != lastActive {
+            lastActive = active
+            isHidden = !active
+            if !active { return }
+        }
+        guard active, isLoaded else { return }
+        guard (now - lastPushAt) >= (1.0 / 32.0) else { return }
+        lastPushAt = now
+
+        let themeKey: String
+        switch cfg.colorTheme {
+        case .auto: themeKey = "auto"
+        case .cyber: themeKey = "violet"
+        case .sunset: themeKey = "amber"
+        case .emerald: themeKey = "emerald"
+        case .ice: themeKey = "cyan"
+        }
+
+        var bandParts = [String]()
+        bandParts.reserveCapacity(48)
+        for i in 0..<48 {
+            bandParts.append(String(format: "%.2f", snapshot.bands[i]))
+        }
+        let bandsJS = "[\(bandParts.joined(separator: ","))]"
+
+        let adj = cfg.adjustments(for: .hexDesk)
+        let effGlow = Float(AuraConfig.mapOffset(adj.bassGlow, min: 0.35, mid: 1.05, max: 1.45))
+
+        let js = String(
+            format: "window.__auraUpdate&&window.__auraUpdate(%.3f,%.3f,%.3f,%.3f,'%@',%d,%.3f,%.3f,%.3f,%.3f,%@);",
+            snapshot.bass,
+            snapshot.mid,
+            snapshot.treble,
+            snapshot.activeFade,
+            themeKey,
+            cfg.hexLightMode ? 1 : 0,
+            Float(cfg.sensitivity),
+            Float(cfg.bassGlow),
+            effGlow,
+            Float(cfg.opacity),
+            bandsJS
+        )
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+}
+
+extension HexDeskWebView: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoaded = true
+    }
+}
+
+private extension HexDeskWebView {
+    static let htmlSource = """
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+      <meta charset="UTF-8" />
+      <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body {
+          width: 100%;
+          height: 100%;
+          overflow: hidden;
+          background: #04070c;
+        }
+        #desk-canvas {
+          display: block;
+          width: 100vw;
+          height: 100vh;
+        }
+      </style>
+    </head>
+    <body>
+      <canvas id="desk-canvas"></canvas>
+      <script>
+        const canvas = document.getElementById('desk-canvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+
+        const DARK_THEMES = {
+          cyan:    { isLight: false, glowRGB: [86, 214, 255],  coreRGB: [208, 248, 255], bgBase: '#04070c', tileTop: [22, 27, 36],   tileBottom: [12, 16, 23] },
+          amber:   { isLight: false, glowRGB: [255, 168, 68],  coreRGB: [255, 236, 195], bgBase: '#090705', tileTop: [28, 25, 22],   tileBottom: [16, 14, 12] },
+          emerald: { isLight: false, glowRGB: [62, 240, 168],  coreRGB: [205, 255, 234], bgBase: '#040a07', tileTop: [20, 29, 26],   tileBottom: [11, 17, 15] },
+          violet:  { isLight: false, glowRGB: [175, 128, 255], coreRGB: [236, 222, 255], bgBase: '#07060c', tileTop: [25, 23, 34],   tileBottom: [14, 13, 21] }
+        };
+
+        const LIGHT_THEMES = {
+          cyan:    { isLight: true, glowRGB: [14, 165, 233], coreRGB: [235, 250, 255], bgBase: '#9aa8bc', tileTop: [240, 244, 249], tileBottom: [216, 224, 235] },
+          amber:   { isLight: true, glowRGB: [245, 158, 11], coreRGB: [255, 249, 225], bgBase: '#a8a29e', tileTop: [246, 243, 238], tileBottom: [224, 218, 210] },
+          emerald: { isLight: true, glowRGB: [16, 185, 129], coreRGB: [232, 255, 246], bgBase: '#98aba6', tileTop: [238, 245, 243], tileBottom: [214, 226, 222] },
+          violet:  { isLight: true, glowRGB: [139, 92, 246], coreRGB: [245, 238, 255], bgBase: '#a29eb3', tileTop: [243, 241, 248], tileBottom: [220, 217, 232] }
+        };
+
+        const CYCLE_KEYS = ['cyan', 'emerald', 'violet', 'amber'];
+
+        function lerpRGB(a, b, t) {
+          return [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t
+          ];
+        }
+
+        function getActiveTheme(time) {
+          const bank = state.appearance === 'light' ? LIGHT_THEMES : DARK_THEMES;
+          if (state.theme !== 'auto' && bank[state.theme]) {
+            return bank[state.theme];
+          }
+          const span = 15.0;
+          const idxF = (time / span) % CYCLE_KEYS.length;
+          const idx0 = Math.floor(idxF);
+          const idx1 = (idx0 + 1) % CYCLE_KEYS.length;
+          const frac = idxF - idx0;
+          const blend = frac > 0.8 ? (frac - 0.8) / 0.2 : 0;
+          const smooth = blend * blend * (3 - 2 * blend);
+          const t0 = bank[CYCLE_KEYS[idx0]];
+          const t1 = bank[CYCLE_KEYS[idx1]];
+          return {
+            isLight: t0.isLight,
+            glowRGB: lerpRGB(t0.glowRGB, t1.glowRGB, smooth),
+            coreRGB: lerpRGB(t0.coreRGB, t1.coreRGB, smooth),
+            bgBase: t0.bgBase,
+            tileTop: lerpRGB(t0.tileTop, t1.tileTop, smooth),
+            tileBottom: lerpRGB(t0.tileBottom, t1.tileBottom, smooth)
+          };
+        }
+
+        const drumZones = [
+          { id: 0, isCenter: true,  binStart: 0,  binEnd: 4,  baseAngle: 0,                  distRatio: 0.00, radiusRatio: 0.44, strength: 1.00, level: 0, x: 0, y: 0, r: 300, r2: 90000 },
+          { id: 1, isCenter: false, binStart: 4,  binEnd: 8,  baseAngle: 0,                  distRatio: 0.52, radiusRatio: 0.32, strength: 0.85, level: 0, x: 0, y: 0, r: 220, r2: 48400 },
+          { id: 2, isCenter: false, binStart: 8,  binEnd: 13, baseAngle: Math.PI / 3,        distRatio: 0.56, radiusRatio: 0.30, strength: 0.80, level: 0, x: 0, y: 0, r: 220, r2: 48400 },
+          { id: 3, isCenter: false, binStart: 13, binEnd: 19, baseAngle: (Math.PI * 2) / 3,  distRatio: 0.50, radiusRatio: 0.30, strength: 0.78, level: 0, x: 0, y: 0, r: 210, r2: 44100 },
+          { id: 4, isCenter: false, binStart: 19, binEnd: 26, baseAngle: Math.PI,            distRatio: 0.54, radiusRatio: 0.32, strength: 0.78, level: 0, x: 0, y: 0, r: 210, r2: 44100 },
+          { id: 5, isCenter: false, binStart: 26, binEnd: 34, baseAngle: (Math.PI * 4) / 3,  distRatio: 0.55, radiusRatio: 0.29, strength: 0.75, level: 0, x: 0, y: 0, r: 200, r2: 40000 },
+          { id: 6, isCenter: false, binStart: 34, binEnd: 44, baseAngle: (Math.PI * 5) / 3,  distRatio: 0.50, radiusRatio: 0.28, strength: 0.72, level: 0, x: 0, y: 0, r: 200, r2: 40000 }
+        ];
+
+        const state = {
+          appearance: 'dark',
+          theme: 'auto',
+          rotationDeg: 15,
+          hexRadius: 54,
+          seamGap: 1.2,
+          glowIntensity: 1.05,
+          pulseContrast: 1.00,
+          sensitivity: 0.55,
+          drumStrength: 0.80,
+          bounceGate: 0.42,
+          opacity: 1.0,
+          idleMix: 1.0,
+          dpr: Math.min(window.devicePixelRatio || 1, 2),
+          width: 0,
+          height: 0,
+          tiles: [],
+          live: {
+            bass: 0,
+            mid: 0,
+            treble: 0,
+            activeFade: 0,
+            bands48: new Float32Array(48)
+          },
+          audio: {
+            bass: 0,
+            glowBreath: 0,
+            shockwaves: [],
+            bands: new Float32Array(24)
+          }
+        };
+
+        window.__auraUpdate = function(bass, mid, treble, activeFade, themeKey, isLight, sens, drumStr, glowInt, opacity, bands) {
+          state.live.bass = bass;
+          state.live.mid = mid;
+          state.live.treble = treble;
+          state.live.activeFade = activeFade;
+          if (themeKey) state.theme = themeKey;
+          state.appearance = isLight ? 'light' : 'dark';
+          if (typeof sens === 'number') state.sensitivity = sens;
+          if (typeof drumStr === 'number') state.drumStrength = drumStr;
+          if (typeof glowInt === 'number') state.glowIntensity = glowInt;
+          if (typeof opacity === 'number') state.opacity = opacity;
+          if (bands && bands.length) {
+            for (let i = 0; i < 48 && i < bands.length; i++) {
+              state.live.bands48[i] = bands[i];
+            }
+          }
+        };
+
+        function updateAudioEnvelope(time) {
+          const activeFade = state.live.activeFade;
+          const targetIdleMix = Math.max(0, Math.min(1, 1 - activeFade));
+          state.idleMix += (targetIdleMix - state.idleMix) * 0.08;
+
+          const bands = state.audio.bands;
+          const halfSpan = Math.min(state.width, state.height) * 0.55;
+          const maxSpan = Math.hypot(state.width, state.height) * 0.5;
+
+          for (let z = 0; z < drumZones.length; z++) {
+            const zone = drumZones[z];
+            if (zone.isCenter) {
+              zone.x = Math.sin(time * 0.55) * halfSpan * 0.12;
+              zone.y = Math.cos(time * 0.43) * halfSpan * 0.10;
+            } else {
+              const orbitAngle = zone.baseAngle + time * 0.18 + Math.sin(time * 0.4 + z) * 0.25;
+              const dist = halfSpan * (zone.distRatio + Math.sin(time * 0.65 + z * 1.3) * 0.12);
+              zone.x = Math.cos(orbitAngle) * dist;
+              zone.y = Math.sin(orbitAngle) * dist;
+            }
+            zone.r = maxSpan * zone.radiusRatio;
+            zone.r2 = zone.r * zone.r;
+          }
+
+          if (activeFade < 0.02) {
+            for (let i = 0; i < bands.length; i++) bands[i] *= 0.85;
+            for (let z = 0; z < drumZones.length; z++) drumZones[z].level *= 0.85;
+          } else {
+            const b48 = state.live.bands48;
+            const s = state.sensitivity;
+            const targetBreath = Math.min(1, (state.live.bass * 0.65 + state.live.mid * 0.45) * activeFade * s);
+            const breathRate = targetBreath > state.audio.glowBreath ? 0.32 : 0.10;
+            state.audio.glowBreath += (targetBreath - state.audio.glowBreath) * breathRate;
+
+            for (let z = 0; z < drumZones.length; z++) {
+              const zone = drumZones[z];
+              let sum = 0;
+              const count = zone.binEnd - zone.binStart;
+              for (let b = zone.binStart; b < zone.binEnd; b++) sum += b48[b] || 0;
+              const raw = (sum / count) * s;
+              const boosted = Math.pow(Math.min(1, raw * (zone.isCenter ? 1.2 : 1.4)), 1.35) * activeFade;
+              const rate = boosted > zone.level ? 0.42 : 0.13;
+              zone.level += (boosted - zone.level) * rate;
+
+              if (boosted > 0.72 && (!zone._lastWave || time - zone._lastWave > 0.34)) {
+                zone._lastWave = time;
+                state.audio.shockwaves.push({ x: zone.x, y: zone.y, radius: 0, alpha: boosted * 0.85 });
+              }
+            }
+            const targetBass = drumZones[0].level;
+            const bassRate = targetBass > state.audio.bass ? 0.38 : 0.11;
+            state.audio.bass += (targetBass - state.audio.bass) * bassRate;
+
+            for (let i = 0; i < bands.length; i++) {
+              const binA = b48[i * 2] || 0;
+              const binB = b48[i * 2 + 1] || 0;
+              const raw = Math.max(binA, binB) * s;
+              const boosted = Math.pow(Math.max(0, raw - 0.10) / 0.90, 1.35) * activeFade;
+              bands[i] = boosted > bands[i] ? bands[i] + (boosted - bands[i]) * 0.55 : bands[i] * 0.86;
+            }
+          }
+
+          for (let i = state.audio.shockwaves.length - 1; i >= 0; i--) {
+            const sw = state.audio.shockwaves[i];
+            sw.radius += 440 * 0.016;
+            sw.alpha *= 0.94;
+            if (sw.alpha < 0.02) state.audio.shockwaves.splice(i, 1);
+          }
+        }
+
+        function hash2D(q, r) {
+          const n = Math.sin(q * 127.1 + r * 311.7) * 43758.5453123;
+          return n - Math.floor(n);
+        }
+
+        function buildGrid() {
+          const R = state.hexRadius;
+          const horiz = Math.sqrt(3) * R;
+          const vert = 1.5 * R;
+          const halfSpan = Math.hypot(state.width, state.height) * 0.5 + R * 2.5;
+          const minCol = Math.floor(-halfSpan / horiz) - 1;
+          const maxCol = Math.ceil(halfSpan / horiz) + 1;
+          const minRow = Math.floor(-halfSpan / vert) - 1;
+          const maxRow = Math.ceil(halfSpan / vert) + 1;
+
+          const tiles = [];
+          for (let row = minRow; row <= maxRow; row++) {
+            const cy = row * vert;
+            const offsetX = (row & 1) ? horiz * 0.5 : 0;
+            for (let col = minCol; col <= maxCol; col++) {
+              const cx = col * horiz + offsetX;
+              if (cx * cx + cy * cy > (halfSpan + R) * (halfSpan + R)) continue;
+              const rnd = hash2D(col, row);
+              const rnd2 = hash2D(col + 19, row - 7);
+              const rnd3 = hash2D(col - 31, row + 13);
+              tiles.push({
+                col, row, cx, cy,
+                tone: (rnd - 0.5) * 6,
+                phase: rnd2 * Math.PI * 2,
+                bandIndex: Math.floor(rnd3 * 24),
+                gateOffset: (rnd - 0.5) * 0.30,
+                bounce: 0,
+                pts: new Float32Array(24)
+              });
+            }
+          }
+          state.tiles = tiles;
+        }
+
+        function resize() {
+          state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+          state.width = window.innerWidth;
+          state.height = window.innerHeight;
+          canvas.width = Math.floor(state.width * state.dpr);
+          canvas.height = Math.floor(state.height * state.dpr);
+          ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+          buildGrid();
+        }
+
+        const MAX_DOME_HEIGHT = 155;
+        const CAM_Z = 720;
+
+        function getSurfaceHeight(x, y) {
+          let h = 0;
+          const drumMul = state.drumStrength;
+          for (let z = 0; z < drumZones.length; z++) {
+            const zone = drumZones[z];
+            const lvl = zone.level * zone.strength * drumMul;
+            if (lvl < 0.008) continue;
+            const dx = x - zone.x, dy = y - zone.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > zone.r2 * 1.65) continue;
+            h += Math.exp((-d2 / zone.r2) * 2.8) * lvl * MAX_DOME_HEIGHT;
+          }
+          return Math.min(h, 240);
+        }
+
+        function getSurfaceHeightAndGrad(x, y) {
+          let h = 0, gx = 0, gy = 0;
+          const drumMul = state.drumStrength;
+          for (let z = 0; z < drumZones.length; z++) {
+            const zone = drumZones[z];
+            const lvl = zone.level * zone.strength * drumMul;
+            if (lvl < 0.008) continue;
+            const dx = x - zone.x, dy = y - zone.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > zone.r2 * 1.65) continue;
+            const hz = Math.exp((-d2 / zone.r2) * 2.8) * lvl * MAX_DOME_HEIGHT;
+            h += hz;
+            const k = (-5.6 / zone.r2) * hz;
+            gx += k * dx; gy += k * dy;
+          }
+          return { h: Math.min(h, 240), gx, gy };
+        }
+
+        function projectPoint(x, y, h) {
+          const denom = Math.max(220, CAM_Z - h);
+          const scale = CAM_Z / denom;
+          return { x: x * scale, y: y * scale };
+        }
+
+        function traceCurvedHex(pts) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0], pts[1]);
+          for (let i = 2; i < 24; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+          ctx.closePath();
+        }
+
+        function getIdleWeights(time) {
+          const span = 15.0;
+          const idxF = (time / span) % 3;
+          const idx0 = Math.floor(idxF);
+          const idx1 = (idx0 + 1) % 3;
+          const frac = idxF - idx0;
+          const blend = frac > 0.85 ? (frac - 0.85) / 0.15 : 0;
+          const w1 = blend * blend * (3 - 2 * blend);
+          const w0 = 1 - w1;
+          const w = [0, 0, 0];
+          w[idx0] += w0; w[idx1] += w1;
+          return { pulse: w[0], breathe: w[1], sparkle: w[2] };
+        }
+
+        function getGlowAt(lx, ly, time, tilePhase, domeNorm, bounce, idleW, sparkleSpot) {
+          const c = state.pulseContrast;
+          const baseFloor = 0.34 - c * 0.32;
+          const pulseGain = 0.35 + c * 1.10;
+          const sharpness = 1.0 + c * 1.4;
+
+          let dynamicWave = 0;
+          if (state.idleMix > 0.005) {
+            let wavePulse = 0;
+            if (idleW.pulse > 0.001) {
+              const phase1 = lx * 0.0055 + ly * 0.0038 - time * 2.55;
+              const beam1 = Math.pow(Math.max(0, Math.sin(phase1)), 3.2 * sharpness);
+              const phase2 = -lx * 0.0032 + ly * 0.0052 - time * 1.75 + 1.4;
+              const beam2 = Math.pow(Math.max(0, Math.sin(phase2)), 4.5 * sharpness) * 0.65;
+              const baseBreath = (Math.sin(time * 1.1 + tilePhase) * 0.5 + 0.5) * 0.12;
+              wavePulse = beam1 + beam2 + baseBreath;
+            }
+            let waveBreathe = 0;
+            if (idleW.breathe > 0.001) {
+              const globalPulse = Math.pow(Math.sin(time * 1.45) * 0.5 + 0.5, 1.3 * sharpness);
+              const wave = Math.pow(Math.sin(lx * 0.0042 + ly * 0.0034 - time * 1.15) * 0.5 + 0.5, 1.4 * sharpness);
+              const localBeat = Math.sin(time * 1.7 + tilePhase) * 0.5 + 0.5;
+              waveBreathe = globalPulse * 0.42 + wave * 0.44 + localBeat * 0.14;
+            }
+            dynamicWave = (wavePulse * idleW.pulse + waveBreathe * idleW.breathe) * state.idleMix;
+          }
+
+          let energy = baseFloor + dynamicWave * pulseGain;
+
+          if (state.audio.glowBreath > 0.005 || domeNorm > 0.01) {
+            energy += state.audio.glowBreath * 0.06 + Math.pow(domeNorm, 1.8) * 0.85;
+          }
+
+          if (state.audio.shockwaves.length > 0) {
+            const band = state.hexRadius * 1.6;
+            for (let i = 0; i < state.audio.shockwaves.length; i++) {
+              const sw = state.audio.shockwaves[i];
+              const d = Math.hypot(lx - sw.x, ly - sw.y);
+              const diff = Math.abs(d - sw.radius);
+              if (diff < band) {
+                const f = 1 - diff / band;
+                energy += f * f * sw.alpha * 0.85;
+              }
+            }
+          }
+
+          if (bounce > 0.01) energy += bounce * 1.45;
+
+          if (sparkleSpot && sparkleSpot.env > 0.005) {
+            const dx = lx - sparkleSpot.x, dy = ly - sparkleSpot.y;
+            const distSq = dx * dx + dy * dy;
+            const infR = state.hexRadius * 3.4;
+            if (distSq < infR * infR) {
+              const t = 1 - Math.sqrt(distSq) / infR;
+              energy += t * t * 1.10 * sparkleSpot.env;
+            }
+          }
+
+          return Math.min(energy * state.glowIntensity * 1.3, 1.95);
+        }
+
+        function drawTile(tile, theme, lightDirX, lightDirY, lightDirZ) {
+          const [gr, gg, gb] = theme.glowRGB;
+          const [cr, cg, cb] = theme.coreRGB;
+          const [tr, tg, tb] = theme.tileTop;
+          const [br, bg, bb] = theme.tileBottom;
+
+          const pts = tile.pts;
+          const energy = tile._energy;
+          const hi = tile.bounce;
+
+          const nx = -tile._gx, ny = -tile._gy, nz = 1.0;
+          const invLen = 1 / Math.hypot(nx, ny, nz);
+          const slopeShade = ((nx * lightDirX + ny * lightDirY + nz * lightDirZ) * invLen - lightDirZ) * 58;
+
+          const domeLift = Math.pow(Math.min(1.25, tile._domeNorm), 1.8) * 12;
+          const lift = tile.tone + slopeShade + domeLift;
+
+          // 1. 细腻丝缎径向光泽基底
+          const rApprox = state.hexRadius;
+          const grad = ctx.createRadialGradient(
+            tile._px + lightDirX * rApprox * 0.35,
+            tile._py + lightDirY * rApprox * 0.35,
+            rApprox * 0.05,
+            tile._px - lightDirX * rApprox * 0.25,
+            tile._py - lightDirY * rApprox * 0.25,
+            rApprox * 1.35
+          );
+
+          const tint = hi * (theme.isLight ? 0.50 : 0.68) + Math.max(0, slopeShade) * 0.004;
+          const sheenBoost = theme.isLight ? 6 : 5;
+          const topR = Math.max(0, Math.min(255, tr + lift + sheenBoost + ((theme.isLight ? gr : cr) - tr) * tint));
+          const topG = Math.max(0, Math.min(255, tg + lift + sheenBoost + ((theme.isLight ? gg : cg) - tg) * tint));
+          const topB = Math.max(0, Math.min(255, tb + lift + sheenBoost + 1 + ((theme.isLight ? gb : cb) - tb) * tint));
+
+          const botR = Math.max(0, Math.min(255, br + lift * 0.72 + (gr - br) * tint * 0.85));
+          const botG = Math.max(0, Math.min(255, bg + lift * 0.72 + (gg - bg) * tint * 0.85));
+          const botB = Math.max(0, Math.min(255, bb + lift * 0.72 + (gb - bb) * tint * 0.85));
+
+          grad.addColorStop(0, `rgb(${topR | 0}, ${topG | 0}, ${topB | 0})`);
+          grad.addColorStop(1, `rgb(${botR | 0}, ${botG | 0}, ${botB | 0})`);
+
+          traceCurvedHex(pts);
+          ctx.fillStyle = grad;
+          ctx.fill();
+
+          // 2. 受接缝微光染色的微妙内壁反光
+          const edgeGlowAlpha = Math.min(0.95, 0.02 + energy * 0.30 + hi * 0.82);
+          ctx.strokeStyle = hi > 0.15
+            ? `rgba(${cr}, ${cg}, ${cb}, ${edgeGlowAlpha.toFixed(3)})`
+            : `rgba(${gr}, ${gg}, ${gb}, ${edgeGlowAlpha.toFixed(3)})`;
+          ctx.lineWidth = 0.95 + hi * 1.05;
+          ctx.stroke();
+
+          // 3. CNC 双重倒角：迎光面细亮边 + 背光面暗部内阴影
+          ctx.beginPath();
+          for (let k = 0; k < 6; k++) {
+            const idx1 = k * 4, idxMid = k * 4 + 2, idx2 = ((k + 1) % 6) * 4;
+            const a1 = (Math.PI / 180) * (60 * k - 30), a2 = (Math.PI / 180) * (60 * (k + 1) - 30);
+            const midA = (a1 + a2) * 0.5;
+            if (Math.cos(midA) * lightDirX + Math.sin(midA) * lightDirY > 0.08) {
+              ctx.moveTo(pts[idx1], pts[idx1 + 1]);
+              ctx.lineTo(pts[idxMid], pts[idxMid + 1]);
+              ctx.lineTo(pts[idx2], pts[idx2 + 1]);
+            }
+          }
+          const rimAlpha = (theme.isLight ? 0.58 : 0.075) + Math.max(0, slopeShade) * 0.004 + hi * 0.22;
+          ctx.strokeStyle = `rgba(255, 255, 255, ${Math.min(0.88, rimAlpha).toFixed(3)})`;
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+
+          ctx.beginPath();
+          for (let k = 0; k < 6; k++) {
+            const idx1 = k * 4, idxMid = k * 4 + 2, idx2 = ((k + 1) % 6) * 4;
+            const a1 = (Math.PI / 180) * (60 * k - 30), a2 = (Math.PI / 180) * (60 * (k + 1) - 30);
+            const midA = (a1 + a2) * 0.5;
+            if (Math.cos(midA) * lightDirX + Math.sin(midA) * lightDirY < -0.10) {
+              ctx.moveTo(pts[idx1], pts[idx1 + 1]);
+              ctx.lineTo(pts[idxMid], pts[idxMid + 1]);
+              ctx.lineTo(pts[idx2], pts[idx2 + 1]);
+            }
+          }
+          ctx.strokeStyle = theme.isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(0, 0, 0, 0.42)';
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+        }
+
+        const HEX_VERTS = [];
+        for (let i = 0; i < 6; i++) {
+          const a = (Math.PI / 180) * (60 * i - 30);
+          HEX_VERTS.push({ cos: Math.cos(a), sin: Math.sin(a) });
+        }
+
+        function render(now) {
+          const time = now * 0.001;
+          const theme = getActiveTheme(time);
+          const idleW = getIdleWeights(time);
+
+          updateAudioEnvelope(time);
+
+          ctx.fillStyle = theme.bgBase;
+          ctx.fillRect(0, 0, state.width, state.height);
+
+          const [gr, gg, gb] = theme.glowRGB;
+          const [cr, cg, cb] = theme.coreRGB;
+
+          const R = state.hexRadius;
+          const baseTileR = Math.max(8, R - state.seamGap * 0.55);
+          const rotRad = (state.rotationDeg * Math.PI) / 180;
+
+          const lAngle = -rotRad - Math.PI * 0.72;
+          const lightDirX = Math.cos(lAngle) * 0.72;
+          const lightDirY = Math.sin(lAngle) * 0.72;
+          const lightDirZ = 0.69;
+
+          ctx.save();
+          ctx.translate(state.width * 0.5, state.height * 0.5);
+          ctx.rotate(rotRad);
+
+          const sortedTiles = [];
+          const activeAudio = state.live.activeFade > 0.02;
+
+          let sparkleSpot = null;
+          if (!activeAudio && idleW.sparkle > 0.01) {
+            const period = 2.6;
+            const slot = Math.floor(time / period);
+            const frac = (time / period) - slot;
+            const env = Math.sin(frac * Math.PI) * idleW.sparkle;
+            const spanX = state.width * 0.34;
+            const spanY = state.height * 0.34;
+            sparkleSpot = {
+              x: (hash2D(slot * 3.1, 7.7) - 0.5) * 2 * spanX,
+              y: (hash2D(11.3, slot * 5.7) - 0.5) * 2 * spanY,
+              env
+            };
+          }
+
+          const activeHighTiles = [];
+          for (let i = 0; i < state.tiles.length; i++) {
+            const tile = state.tiles[i];
+            const gate = Math.max(0.08, Math.min(0.92, state.bounceGate + tile.gateOffset));
+
+            let targetBounce = 0;
+            if (activeAudio) {
+              const bandVal = state.audio.bands[tile.bandIndex];
+              if (bandVal > gate) {
+                targetBounce = Math.min(1, (bandVal - gate) / (1 - gate) * 1.15);
+              }
+            }
+            const bRate = targetBounce > tile.bounce ? 0.45 : 0.11;
+            tile.bounce += (targetBounce - tile.bounce) * bRate;
+            if (tile.bounce > 0.03) activeHighTiles.push(tile);
+          }
+
+          function getTileBulgeAt(x, y) {
+            if (!activeHighTiles.length) return 0;
+            const rBulge2 = (state.hexRadius * 1.35) * (state.hexRadius * 1.35);
+            let h = 0;
+            for (let j = 0; j < activeHighTiles.length; j++) {
+              const ht = activeHighTiles[j];
+              const dx = x - ht.cx, dy = y - ht.cy;
+              const d2 = dx * dx + dy * dy;
+              if (d2 > rBulge2 * 1.6) continue;
+              h += Math.exp((-d2 / rBulge2) * 3.0) * ht.bounce * 46;
+            }
+            return h;
+          }
+
+          const useCurvedBulge = activeAudio || activeHighTiles.length > 0;
+          for (let i = 0; i < state.tiles.length; i++) {
+            const tile = state.tiles[i];
+
+            let hCenter = 0, gx = 0, gy = 0;
+            if (useCurvedBulge) {
+              const hg = activeAudio ? getSurfaceHeightAndGrad(tile.cx, tile.cy) : { h: 0, gx: 0, gy: 0 };
+              hCenter = hg.h + getTileBulgeAt(tile.cx, tile.cy);
+              gx = hg.gx; gy = hg.gy;
+            }
+
+            const projC = projectPoint(tile.cx, tile.cy, hCenter);
+            tile._px = projC.x; tile._py = projC.y;
+            tile._hTotal = hCenter;
+            tile._gx = gx; tile._gy = gy;
+            tile._domeNorm = Math.min(1.25, hCenter / MAX_DOME_HEIGHT);
+
+            const pts = tile.pts;
+            const rLocal = baseTileR;
+            for (let k = 0; k < 6; k++) {
+              const v1 = HEX_VERTS[k], v2 = HEX_VERTS[(k + 1) % 6];
+              const vx = tile.cx + v1.cos * rLocal, vy = tile.cy + v1.sin * rLocal;
+              const pv = projectPoint(vx, vy, useCurvedBulge ? ((activeAudio ? getSurfaceHeight(vx, vy) : 0) + getTileBulgeAt(vx, vy)) : 0);
+              pts[k * 4] = pv.x; pts[k * 4 + 1] = pv.y;
+
+              const mx = tile.cx + (v1.cos + v2.cos) * 0.5 * rLocal, my = tile.cy + (v1.sin + v2.sin) * 0.5 * rLocal;
+              const pm = projectPoint(mx, my, useCurvedBulge ? ((activeAudio ? getSurfaceHeight(mx, my) : 0) + getTileBulgeAt(mx, my)) : 0);
+              pts[k * 4 + 2] = pm.x; pts[k * 4 + 3] = pm.y;
+            }
+
+            tile._energy = getGlowAt(tile.cx, tile.cy, time, tile.phase, tile._domeNorm, tile.bounce, idleW, sparkleSpot);
+            sortedTiles.push(tile);
+          }
+
+          ctx.save();
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          for (let i = 0; i < sortedTiles.length; i++) {
+            const tile = sortedTiles[i];
+            const energy = tile._energy;
+            if (energy <= 0.02) continue;
+
+            traceCurvedHex(tile.pts);
+            ctx.strokeStyle = `rgba(${gr}, ${gg}, ${gb}, ${Math.min(0.68, energy * 0.44).toFixed(3)})`;
+            ctx.lineWidth = state.seamGap + 5.0 + tile._domeNorm * 3.5 + tile.bounce * 4;
+            ctx.stroke();
+
+            ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${Math.min(0.98, energy * 0.72).toFixed(3)})`;
+            ctx.lineWidth = Math.max(1, state.seamGap * 0.78);
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          if (useCurvedBulge) sortedTiles.sort((a, b) => a._hTotal - b._hTotal);
+
+          for (let i = 0; i < sortedTiles.length; i++) {
+            drawTile(sortedTiles[i], theme, lightDirX, lightDirY, lightDirZ);
+          }
+
+          ctx.restore();
+
+          const vignette = ctx.createRadialGradient(
+            state.width * 0.5, state.height * 0.5, Math.min(state.width, state.height) * 0.25,
+            state.width * 0.5, state.height * 0.5, Math.max(state.width, state.height) * 0.82
+          );
+          vignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
+          vignette.addColorStop(1, theme.isLight ? 'rgba(30, 41, 59, 0.16)' : 'rgba(0, 0, 0, 0.44)');
+          ctx.fillStyle = vignette;
+          ctx.fillRect(0, 0, state.width, state.height);
+
+          canvas.style.opacity = state.opacity;
+          requestAnimationFrame(render);
+        }
+
+        window.addEventListener('resize', resize);
+        resize();
+        requestAnimationFrame(render);
+      </script>
+    </body>
+    </html>
+    """
+}

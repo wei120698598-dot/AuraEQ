@@ -15,6 +15,7 @@ final class DesktopWallpaperManager {
     private final class DisplayRig {
         let liveContainer: NSView
         let metalView: MetalWallpaperView
+        let hexDeskWebView: HexDeskWebView
         let subwooferWebView: SubwooferWebView
         let overlayView: VisualizerOverlayView
         var shells: [NSWindow] = []
@@ -31,6 +32,10 @@ final class DesktopWallpaperManager {
             let metal = MetalWallpaperView(frame: container.bounds)
             metal.autoresizingMask = [.width, .height]
 
+            let hexWeb = HexDeskWebView(frame: container.bounds)
+            hexWeb.autoresizingMask = [.width, .height]
+            hexWeb.isHidden = (ConfigStore.shared.config.wallpaperPreset != .hexDesk)
+
             let subWeb = SubwooferWebView(frame: container.bounds)
             subWeb.autoresizingMask = [.width, .height]
             subWeb.isHidden = (ConfigStore.shared.config.style != .subwoofer)
@@ -39,11 +44,13 @@ final class DesktopWallpaperManager {
             overlay.autoresizingMask = [.width, .height]
 
             container.addSubview(metal)
+            container.addSubview(hexWeb)
             container.addSubview(subWeb)
             container.addSubview(overlay)
 
             self.liveContainer = container
             self.metalView = metal
+            self.hexDeskWebView = hexWeb
             self.subwooferWebView = subWeb
             self.overlayView = overlay
         }
@@ -458,9 +465,11 @@ final class DesktopWallpaperManager {
         let dt = Float(min(0.05, max(0.001, now - lastFrameAt)))
         lastFrameAt = now
 
-        let snap = AudioTapEngine.shared.sampleFrame(sensitivity: Float(cfg.sensitivity), dt: dt)
+        let effSensitivity: Float = (cfg.wallpaperPreset == .hexDesk) ? 1.0 : Float(cfg.sensitivity)
+        let snap = AudioTapEngine.shared.sampleFrame(sensitivity: effSensitivity, dt: dt)
         for rig in rigs where !rig.metalView.isPaused {
             rig.metalView.currentSnapshot = snap
+            rig.hexDeskWebView.update(snapshot: snap, cfg: cfg, now: now)
             rig.subwooferWebView.update(snapshot: snap, cfg: cfg, now: now)
             rig.overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
         }

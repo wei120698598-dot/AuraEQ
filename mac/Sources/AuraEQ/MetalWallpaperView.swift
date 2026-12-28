@@ -680,6 +680,9 @@ fragment float4 aura_fragment(VertexOut in [[stage_in]],
     if (u.mode < 0) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
+    if (u.mode == 8) {
+        return float4(0.016, 0.027, 0.047, 1.0);
+    }
     float3 color;
     if (u.mode == 0) color = renderNebula(in.uv, u, waterTex);
     else if (u.mode == 1) color = renderLiquid(in.uv, u);

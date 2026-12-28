@@ -560,20 +560,6 @@ private struct VisualTabView: View {
                             }
                         }
                     }
-                    if store.config.style == .subwoofer {
-                        HStack(spacing: 5) {
-                            Text("襟翼")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.55))
-                                .padding(.trailing, 2)
-                            ForEach(SubwooferWingMode.allCases) { wm in
-                                selectChip(wm.label, active: store.config.subwooferWingMode == wm, compact: true) {
-                                    store.config.subwooferWingMode = wm
-                                }
-                            }
-                        }
-                        .padding(.top, 3)
-                    }
                 }
 
                 // 5K Metal Shaders with visual gradient thumbnails!
@@ -593,6 +579,16 @@ private struct VisualTabView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.75))
                 )) {
+                    if store.config.wallpaperPreset == .hexDesk {
+                        HStack(spacing: 5) {
+                            selectChip("深色系", active: !store.config.hexLightMode, compact: true) {
+                                store.config.hexLightMode = false
+                            }
+                            selectChip("浅色系", active: store.config.hexLightMode, compact: true) {
+                                store.config.hexLightMode = true
+                            }
+                        }
+                    }
                     HStack(spacing: 5) {
                         ForEach(ColorTheme.allCases) { theme in
                             paletteDotChip(theme)
@@ -607,11 +603,18 @@ private struct VisualTabView: View {
                     }
                 }
 
-                // Hairline Sliders
-                groupCard(title: "参数微调") {
-                    sliderRow("透明度", value: $store.config.opacity, range: 0.2...1.0, text: "\(Int(store.config.opacity * 100))%")
-                    sliderRow("灵敏度", value: $store.config.sensitivity, range: 0.5...2.5, text: String(format: "%.2fx", store.config.sensitivity))
-                    sliderRow("低音发光", value: $store.config.bassGlow, range: 0...1.0, text: "\(Int(store.config.bassGlow * 100))%")
+                // Hairline Sliders (-1.0 ... 1.0, 0 = effect default; remembered per wallpaperPreset)
+                groupCard(title: "参数微调", trailing: AnyView(
+                    Button("重置") {
+                        store.config.setAdjustment(PresetAdjustments(), for: store.config.wallpaperPreset)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.62))
+                )) {
+                    sliderRow("透明度", value: adjBinding(\.opacity), range: -1.0...1.0, text: formatOffset(adjValue(\.opacity)))
+                    sliderRow("灵敏度", value: adjBinding(\.sensitivity), range: -1.0...1.0, text: formatOffset(adjValue(\.sensitivity)))
+                    sliderRow("低音发光", value: adjBinding(\.bassGlow), range: -1.0...1.0, text: formatOffset(adjValue(\.bassGlow)))
                 }
 
                 HStack {
@@ -672,6 +675,8 @@ private struct VisualTabView: View {
             RadialGradient(colors: [.black, Color(red: 0.08, green: 0.92, blue: 1.0), Color(red: 0.12, green: 0.34, blue: 0.92), Color(red: 0.01, green: 0.02, blue: 0.06)], center: .center, startRadius: 3, endRadius: 28)
         case .bokeh:
             RadialGradient(colors: [Color(red: 0.12, green: 0.88, blue: 0.62), Color(red: 0.03, green: 0.42, blue: 0.56), Color(red: 0.01, green: 0.03, blue: 0.03)], center: .center, startRadius: 2, endRadius: 32)
+        case .hexDesk:
+            LinearGradient(colors: [Color(red: 0.05, green: 0.07, blue: 0.11), Color(red: 0.16, green: 0.48, blue: 0.62), Color(red: 0.04, green: 0.06, blue: 0.09)], startPoint: .topLeading, endPoint: .bottomTrailing)
         case .transparent:
             LinearGradient(colors: [Color.white.opacity(0.16), Color.white.opacity(0.05)], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
@@ -730,6 +735,29 @@ private struct VisualTabView: View {
                 .foregroundStyle(active ? Color(white: 0.08) : .white.opacity(0.78))
         }
         .buttonStyle(.plain)
+    }
+
+    private func adjValue(_ keyPath: WritableKeyPath<PresetAdjustments, Double>) -> Double {
+        store.config.adjustments(for: store.config.wallpaperPreset)[keyPath: keyPath]
+    }
+
+    private func adjBinding(_ keyPath: WritableKeyPath<PresetAdjustments, Double>) -> Binding<Double> {
+        Binding(
+            get: {
+                store.config.adjustments(for: store.config.wallpaperPreset)[keyPath: keyPath]
+            },
+            set: { newValue in
+                let preset = store.config.wallpaperPreset
+                var adj = store.config.adjustments(for: preset)
+                adj[keyPath: keyPath] = newValue
+                store.config.setAdjustment(adj, for: preset)
+            }
+        )
+    }
+
+    private func formatOffset(_ v: Double) -> String {
+        if abs(v) < 0.005 { return "0.00" }
+        return String(format: "%+.2f", v)
     }
 
     private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {

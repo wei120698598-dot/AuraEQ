@@ -694,42 +694,24 @@ final class VisualizerOverlayView: NSView {
         }
     }
 
-    private func buildSubwooferWingPath(innerR: CGFloat, outerR: CGFloat, wingMode: SubwooferWingMode, time: CGFloat) -> CGMutablePath {
+    private func buildSubwooferWingPath(innerR: CGFloat, outerR: CGFloat, time: CGFloat) -> CGMutablePath {
         let segs = 200
         let span = outerR - innerR
         let path = CGMutablePath()
 
-        if wingMode == .classic {
-            // Exact v9 single-layer wing formula (restrained crescent inside ring, smooth gentle lobes on big hits)
-            let shift = sin(time * 0.27) * 0.52
-            let e = max(0, swBassSmooth - 0.08)
-            for i in 0...segs {
-                let th = CGFloat(i) / CGFloat(segs) * .pi * 2
-                let a = th - shift
-                let side = abs(sin(a))
-                let topBias = 0.45 + 0.55 * sin(a * 2.0 + time * 1.15)
-                let mainEar = pow(side, 1.45) * pow(max(0, topBias), 0.78)
-                let aux = pow(max(0, cos(a * 3.0 - time * 0.9)), 3.2) * 0.22
-                let r = innerR + span * (0.04 + (mainEar + aux) * e * 1.48)
-                let pt = CGPoint(x: cos(th) * r, y: sin(th) * r)
-                if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
-            }
-        } else {
-            // v9 single-layer wing + v6 spring-damped harmonic bounce
-            let sigma: CGFloat = 0.43
-            let phaseJitter = time * 0.9
-            for i in 0...segs {
-                let th = CGFloat(i) / CGFloat(segs) * .pi * 2
-                let folded = atan2(sin(th), abs(cos(th)))
-                let d = folded - swElev
-                let primary = exp(-(d * d) / (2.0 * sigma * sigma))
-                let secD = (folded + swElev * 0.65) / (sigma * 1.25)
-                let secondary = exp(-(secD * secD)) * 0.22
-                let organic = 1.0 + 0.07 * sin(th * 4.0 + phaseJitter) + 0.04 * cos(th * 6.0 - phaseJitter * 1.3)
-                let r = innerR + span * (0.04 + (primary + secondary) * swBurst * 0.76 * organic)
-                let pt = CGPoint(x: cos(th) * r, y: sin(th) * r)
-                if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
-            }
+        // Exact v9 single-layer wing formula (restrained crescent inside ring, smooth gentle lobes on big hits)
+        let shift = sin(time * 0.27) * 0.52
+        let e = max(0, swBassSmooth - 0.08)
+        for i in 0...segs {
+            let th = CGFloat(i) / CGFloat(segs) * .pi * 2
+            let a = th - shift
+            let side = abs(sin(a))
+            let topBias = 0.45 + 0.55 * sin(a * 2.0 + time * 1.15)
+            let mainEar = pow(side, 1.45) * pow(max(0, topBias), 0.78)
+            let aux = pow(max(0, cos(a * 3.0 - time * 0.9)), 3.2) * 0.22
+            let r = innerR + span * (0.04 + (mainEar + aux) * e * 1.48)
+            let pt = CGPoint(x: cos(th) * r, y: sin(th) * r)
+            if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
         }
         path.closeSubpath()
         return path
@@ -801,7 +783,6 @@ final class VisualizerOverlayView: NSView {
         let t = CGFloat(currentTime)
         let bass = swBassSmooth
         let glowBoost = max(0.35, CGFloat(cfg.bassGlow))
-        let wingMode = cfg.subwooferWingMode
         let cs = CGColorSpaceCreateDeviceRGB()
 
         // Match v9 proportions exactly!
@@ -819,8 +800,8 @@ final class VisualizerOverlayView: NSView {
         ctx.translateBy(x: cx, y: cy)
 
         // 1. Unified single-layer smooth polar wave (EXACT v9: hugs inside donut; overflows softly only on big drops)
-        let wavePath = buildSubwooferWingPath(innerR: innerR, outerR: outerR, wingMode: wingMode, time: t)
-        let wingActive = wingMode == .classic ? bass : min(1.0, max(0.0, (swBurst - 0.35) / 1.35))
+        let wavePath = buildSubwooferWingPath(innerR: innerR, outerR: outerR, time: t)
+        let wingActive = bass
 
         if wingActive > 0.58 {
             let outAlpha = min(1.0, (wingActive - 0.54) / 0.46)
