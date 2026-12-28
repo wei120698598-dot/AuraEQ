@@ -4,11 +4,12 @@ import WebKit
 /// WKWebView hosting the exact v9 Hexagonal Desk Canvas 2D engine,
 /// with Dark/Light appearance switching, 5 color themes (auto 15s cycle + 4 fixed),
 /// 15s idle pulse rotation (pulse -> breathe -> local patch),
-/// 7-zone 3D curved drumhead + single-tile micro-bulge highlight, and clean CNC double-bevel tiles.
+/// bass-driven per-hexagon pop-up, pointer-follow highlight, and clean CNC double-bevel tiles.
 final class HexDeskWebView: NSView {
     private let webView: WKWebView
     private var isLoaded = false
     private var lastPushAt: CFTimeInterval = 0
+    private var lastPointerAt: CFTimeInterval = 0
     private var lastActive = false
 
     override init(frame frameRect: NSRect) {
@@ -78,6 +79,24 @@ final class HexDeskWebView: NSView {
             Float(cfg.opacity),
             bandsJS
         )
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    /// Updates the pointer-follow highlight. `point` is in this view's bounds
+    /// (AppKit bottom-left origin); nil fades the highlight out.
+    func updatePointer(_ point: NSPoint?) {
+        guard isLoaded, ConfigStore.shared.config.wallpaperPreset == .hexDesk else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastPointerAt >= 1.0 / 60.0 else { return }
+        lastPointerAt = now
+        let js: String
+        if let point {
+            let x = point.x
+            let y = bounds.height - point.y
+            js = String(format: "window.__auraPointer&&window.__auraPointer(%.1f,%.1f,1);", x, y)
+        } else {
+            js = "window.__auraPointer&&window.__auraPointer(0,0,0);"
+        }
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -229,7 +248,15 @@ private extension HexDeskWebView {
             glowBreath: 0,
             shockwaves: [],
             bands: new Float32Array(24)
-          }
+          },
+          pointer: { x: 0, y: 0, active: 0, fade: 0, lastMove: -10 }
+        };
+
+        window.__auraPointer = function(x, y, active) {
+          state.pointer.x = x;
+          state.pointer.y = y;
+          state.pointer.active = active ? 1 : 0;
+          state.pointer.lastMove = performance.now() * 0.001;
         };
 
         window.__auraUpdate = function(bass, mid, treble, activeFade, themeKey, isLight, sens, drumStr, glowInt, opacity, bands) {
@@ -632,6 +659,21 @@ private extension HexDeskWebView {
               x: (hash2D(slot * 3.1, 7.7) - 0.5) * 2 * spanX,
               y: (hash2D(11.3, slot * 5.7) - 0.5) * 2 * spanY,
               env
+            };
+          }
+
+          // Pointer movement reuses the exact idle sparkle spot: a brief seam disturbance,
+          // no tile-face highlight, and it fades out on its own once the pointer stops.
+          const ptr = state.pointer;
+          const moving = ptr.active && (time - ptr.lastMove) < 0.06;
+          ptr.fade = followExp(ptr.fade, moving ? 1 : 0, 0.02, 0.09, dt);
+          if (ptr.fade > 0.005) {
+            const pdx = ptr.x - state.width * 0.5, pdy = ptr.y - state.height * 0.5;
+            const cosR = Math.cos(rotRad), sinR = Math.sin(rotRad);
+            sparkleSpot = {
+              x: pdx * cosR + pdy * sinR,
+              y: -pdx * sinR + pdy * cosR,
+              env: ptr.fade
             };
           }
 

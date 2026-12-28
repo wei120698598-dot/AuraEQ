@@ -68,6 +68,8 @@ final class DesktopWallpaperManager {
     private var lastSnapshotPreset: WallpaperPreset?
     private var snapshotWork: DispatchWorkItem?
     private var spaceConfirmWork: DispatchWorkItem?
+    private var mouseMonitors: [Any] = []
+    private var lastPointerScreen: Int?
 
     // One-time cleanup keys from the legacy WallpaperMirror approach (restores user's system wallpaper cleanly)
     private let legacyMirrorDir: URL = {
@@ -106,6 +108,46 @@ final class DesktopWallpaperManager {
         ensureActiveSpaceShells()
         scheduleSnapshotRefresh(after: 0.5, force: true)
         startRenderLoop()
+        startPointerMonitor()
+    }
+
+    // MARK: - Pointer-Follow Highlight
+
+    private func startPointerMonitor() {
+        guard mouseMonitors.isEmpty else { return }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
+        let handler: (NSEvent) -> Void = { [weak self] event in
+            self?.handleGlobalMouseMove(event)
+        }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handler) {
+            mouseMonitors.append(monitor)
+        }
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { event in
+            handler(event)
+            return event
+        }) {
+            mouseMonitors.append(monitor)
+        }
+    }
+
+    private func handleGlobalMouseMove(_ event: NSEvent) {
+        guard ConfigStore.shared.config.enabled,
+              ConfigStore.shared.config.wallpaperPreset == .hexDesk else { return }
+        let screens = NSScreen.screens
+        let point = event.locationInWindow
+        let screenIndex = screens.firstIndex { $0.frame.contains(point) }
+
+        if screenIndex != lastPointerScreen {
+            if let prev = lastPointerScreen, prev < rigs.count {
+                rigs[prev].hexDeskWebView.updatePointer(nil)
+            }
+            lastPointerScreen = screenIndex
+        }
+        guard let idx = screenIndex, idx < rigs.count else { return }
+        let origin = screens[idx].frame.origin
+        rigs[idx].hexDeskWebView.updatePointer(
+            NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        )
     }
 
     @objc private func handleScreenChange() {
