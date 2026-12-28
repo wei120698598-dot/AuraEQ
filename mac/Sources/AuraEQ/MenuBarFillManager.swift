@@ -6,8 +6,8 @@ import Combine
 
 /// On macOS 15 the menu bar background and app-menu titles live in one WindowServer window
 /// (level 24, sublevel 0) while status items sit at level 25. Placing a click-through panel at
-/// level 24 / sublevel 1 lets AuraEQ's live wallpaper run to the very top edge of the screen
-/// while native menus and status items remain fully interactive.
+/// level 24 / sublevel 1 with the same solid colour the wallpaper fades into at its top edge
+/// lets the wallpaper run seamlessly to the top of the screen with ZERO frame capture.
 final class MenuBarFillManager {
     static let shared = MenuBarFillManager()
 
@@ -15,9 +15,7 @@ final class MenuBarFillManager {
     private var screen: NSScreen = NSScreen.main ?? NSScreen.screens[0]
     private let reader = AXMenuTitleReader()
     private var cancellables = Set<AnyCancellable>()
-    private var captureTimer: Timer?
     private var trustTimer: Timer?
-    private var capturing = false
 
     private init() {}
 
@@ -68,16 +66,10 @@ final class MenuBarFillManager {
             self.update()
         }
 
-        captureTimer = Timer(timeInterval: 1.0 / 10.0, repeats: true) { [weak self] _ in
-            self?.captureStrip()
-        }
-        RunLoop.main.add(captureTimer!, forMode: .common)
-
         update()
     }
 
     func stop() {
-        captureTimer?.invalidate()
         trustTimer?.invalidate()
         reader.detach()
         overlay?.orderOut(nil)
@@ -119,25 +111,11 @@ final class MenuBarFillManager {
             reader.isDrawable &&
             hasLiveWallpaper
         if show {
+            overlay.bar.isLight = cfg.hexLightMode
             overlay.bar.titles = reader.items
             overlay.show()
         } else {
             overlay.orderOut(nil)
-        }
-    }
-
-    private func captureStrip() {
-        guard !capturing, let overlay, overlay.isVisible,
-              DesktopWallpaperManager.shared.activeShellWindow(for: 0) != nil else { return }
-        capturing = true
-        let barHeight = overlay.frame.height
-        let scale = screen.backingScaleFactor
-        DesktopWallpaperManager.shared.captureTopStrip(barHeight: barHeight, scale: scale) { [weak self] image in
-            DispatchQueue.main.async {
-                guard let self, let image, self.overlay?.isVisible == true else { return }
-                self.overlay?.bar.wallpaper = image
-            }
-            self?.capturing = false
         }
     }
 }
@@ -287,7 +265,7 @@ private final class AXMenuTitleReader {
 // MARK: - Menu bar overlay window & view
 
 private final class MenuBarFillView: NSView {
-    var wallpaper: CGImage? { didSet { if wallpaper !== oldValue { needsDisplay = true } } }
+    var isLight: Bool = false { didSet { if isLight != oldValue { needsDisplay = true } } }
     var titles: [AXMenuTitle] = [] { didSet { if titles != oldValue { needsDisplay = true } } }
     var screenOrigin: CGPoint = .zero { didSet { if screenOrigin != oldValue { needsDisplay = true } } }
 
@@ -295,43 +273,15 @@ private final class MenuBarFillView: NSView {
     override var isOpaque: Bool { true }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 
-    private var averageLuminance: CGFloat = 0
-
-    private func measure(_ image: CGImage) {
-        guard let ctx = CGContext(data: nil, width: 64, height: 4, bitsPerComponent: 8, bytesPerRow: 64 * 4,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 4))
-        var sum: CGFloat = 0
-        for i in 0..<(64 * 4) {
-            let r = CGFloat(data[i * 4]) / 255
-            let g = CGFloat(data[i * 4 + 1]) / 255
-            let b = CGFloat(data[i * 4 + 2]) / 255
-            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
-        }
-        averageLuminance = sum / CGFloat(64 * 4)
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        if let wallpaper {
-            measure(wallpaper)
-            ctx.saveGState()
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.interpolationQuality = .high
-            ctx.draw(wallpaper, in: bounds)
-            ctx.restoreGState()
-        } else {
-            NSColor.windowBackgroundColor.setFill()
-            bounds.fill()
-        }
+        // Exact same solid colour the wallpaper fades into at its top edge (no capture needed).
+        let darkText = isLight
+        TopEdgeFadeView.solidColor(isLight: isLight).setFill()
+        bounds.fill()
 
-        // Match the status items' colour (macOS picks it from the desktop wallpaper tint) and
-        // add a faint top-down scrim so menu titles stay legible over bright or busy patches.
-        let darkText = averageLuminance > 0.42
-        let scrimAlpha: CGFloat = darkText ? 0.14 : 0.10
+        // Faint top-down scrim so menu titles stay legible.
+        let scrimAlpha: CGFloat = darkText ? 0.12 : 0.10
         let scrimColor = darkText ? NSColor.white : NSColor.black
         NSColor.clear.setFill()
         let grad = NSGradient(starting: scrimColor.withAlphaComponent(scrimAlpha),

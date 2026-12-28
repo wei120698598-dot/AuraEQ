@@ -100,19 +100,20 @@ final class HexDeskWebView: NSView {
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    /// Exports only the top strip of the live canvas for the menu-bar mirror.
-    /// Uses the view's own canvas — no screen capture permission required.
-    func captureTopStrip(heightPixels: Int, _ completion: @escaping (CGImage?) -> Void) {
+    /// Exports a downscaled full-canvas snapshot for inactive Space shells (low-frequency only).
+    func captureFullFrame(maxWidth: Int, _ completion: @escaping (CGImage?) -> Void) {
         guard isLoaded else { completion(nil); return }
         let js = """
         (() => {
           const c = document.getElementById('desk-canvas');
           if (!c || !c.width || !c.height) return '';
-          const h = Math.min(\(heightPixels), c.height);
+          const scale = Math.min(1, \(maxWidth) / c.width);
+          const w = Math.max(1, Math.round(c.width * scale));
+          const h = Math.max(1, Math.round(c.height * scale));
           const out = document.createElement('canvas');
-          out.width = c.width; out.height = h;
-          out.getContext('2d').drawImage(c, 0, 0, c.width, h, 0, 0, c.width, h);
-          return out.toDataURL('image/png');
+          out.width = w; out.height = h;
+          out.getContext('2d').drawImage(c, 0, 0, c.width, c.height, 0, 0, w, h);
+          return out.toDataURL('image/jpeg', 0.82);
         })()
         """
         webView.evaluateJavaScript(js) { result, _ in
@@ -359,7 +360,7 @@ private extension HexDeskWebView {
           const R = state.hexRadius;
           const horiz = Math.sqrt(3) * R;
           const vert = 1.5 * R;
-          const halfSpan = Math.hypot(state.width, state.height) * 0.5 + R * 2.5;
+          const halfSpan = Math.hypot(state.width, state.height) * 0.5 + R * 0.6;
           const minCol = Math.floor(-halfSpan / horiz) - 1;
           const maxCol = Math.ceil(halfSpan / horiz) + 1;
           const minRow = Math.floor(-halfSpan / vert) - 1;
@@ -677,6 +678,11 @@ private extension HexDeskWebView {
             };
           }
 
+          // Cull tiles outside the rotated viewport (perspective only pushes them further out).
+          const cosR = Math.cos(rotRad), sinR = Math.sin(rotRad);
+          const visX = state.width * 0.5 * Math.abs(cosR) + state.height * 0.5 * Math.abs(sinR) + R * 1.8 + 40;
+          const visY = state.width * 0.5 * Math.abs(sinR) + state.height * 0.5 * Math.abs(cosR) + R * 1.8 + 40;
+
           const popAmp = getPopAmplitude();
           let anyPop = false;
           for (let i = 0; i < state.tiles.length; i++) {
@@ -716,6 +722,7 @@ private extension HexDeskWebView {
 
           for (let i = 0; i < state.tiles.length; i++) {
             const tile = state.tiles[i];
+            if (Math.abs(tile.cx) > visX || Math.abs(tile.cy) > visY) continue;
             const hTile = tile.bounce * popAmp;
 
             // Rigid flat hex lifted toward the camera; no per-vertex deformation.

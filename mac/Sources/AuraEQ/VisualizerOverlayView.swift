@@ -167,23 +167,6 @@ final class VisualizerOverlayView: NSView {
             rebuildLyricParticles()
         }
 
-        // Upsample 64 -> 96 bars with snappy peak physics
-        for i in 0..<barCount {
-            let fIdx = Double(i) / Double(barCount - 1) * 63.0
-            let i0 = Int(floor(fIdx))
-            let i1 = min(63, i0 + 1)
-            let frac = Float(fIdx - Double(i0))
-            let val = CGFloat(snapshot.bands[i0] * (1 - frac) + snapshot.bands[i1] * frac) * CGFloat(snapshot.activeFade)
-            smooth[i] = val
-            if val >= peaks[i] {
-                peaks[i] = val
-                peakVel[i] = 0
-            } else {
-                peakVel[i] += CGFloat(dt) * 1.35
-                peaks[i] = max(val, peaks[i] - peakVel[i] * CGFloat(dt))
-            }
-        }
-
         let w = bounds.width
         let h = bounds.height
         let pal = PaletteColors.resolve(preset: cfg.wallpaperPreset, theme: cfg.colorTheme)
@@ -225,6 +208,25 @@ final class VisualizerOverlayView: NSView {
         }
         if isHidden {
             isHidden = false
+        }
+
+        // Upsample 64 -> 96 bars only when a 2D visualizer is actually drawn
+        if hasVisualizer {
+            for i in 0..<barCount {
+                let fIdx = Double(i) / Double(barCount - 1) * 63.0
+                let i0 = Int(floor(fIdx))
+                let i1 = min(63, i0 + 1)
+                let frac = Float(fIdx - Double(i0))
+                let val = CGFloat(snapshot.bands[i0] * (1 - frac) + snapshot.bands[i1] * frac) * CGFloat(snapshot.activeFade)
+                smooth[i] = val
+                if val >= peaks[i] {
+                    peaks[i] = val
+                    peakVel[i] = 0
+                } else {
+                    peakVel[i] += CGFloat(dt) * 1.35
+                    peaks[i] = max(val, peaks[i] - peakVel[i] * CGFloat(dt))
+                }
+            }
         }
 
         // Advance physics only for active subsystems

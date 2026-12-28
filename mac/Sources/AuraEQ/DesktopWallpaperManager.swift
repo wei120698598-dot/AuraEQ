@@ -17,6 +17,7 @@ final class DesktopWallpaperManager {
         let metalView: MetalWallpaperView
         let hexDeskWebView: HexDeskWebView
         let subwooferWebView: SubwooferWebView
+        let topFadeView: TopEdgeFadeView
         let overlayView: VisualizerOverlayView
         var shells: [NSWindow] = []
         weak var activeShell: NSWindow?
@@ -40,18 +41,24 @@ final class DesktopWallpaperManager {
             subWeb.autoresizingMask = [.width, .height]
             subWeb.isHidden = (ConfigStore.shared.config.style != .subwoofer)
 
+            let fade = TopEdgeFadeView(frame: container.bounds)
+            fade.autoresizingMask = [.width, .height]
+            fade.isHidden = (ConfigStore.shared.config.wallpaperPreset == .transparent)
+
             let overlay = VisualizerOverlayView(frame: container.bounds)
             overlay.autoresizingMask = [.width, .height]
 
             container.addSubview(metal)
             container.addSubview(hexWeb)
             container.addSubview(subWeb)
+            container.addSubview(fade)
             container.addSubview(overlay)
 
             self.liveContainer = container
             self.metalView = metal
             self.hexDeskWebView = hexWeb
             self.subwooferWebView = subWeb
+            self.topFadeView = fade
             self.overlayView = overlay
         }
     }
@@ -70,6 +77,9 @@ final class DesktopWallpaperManager {
     private var spaceConfirmWork: DispatchWorkItem?
     private var mouseMonitors: [Any] = []
     private var lastPointerScreen: Int?
+    private var cachedOnScreenWindows: [[String: Any]] = []
+    private var lastWindowScanAt: CFTimeInterval = 0
+    private var snapshotRetryCount = 0
 
     // One-time cleanup keys from the legacy WallpaperMirror approach (restores user's system wallpaper cleanly)
     private let legacyMirrorDir: URL = {
@@ -159,12 +169,12 @@ final class DesktopWallpaperManager {
     private func handleSpaceChange() {
         restoreLegacyMirroredWallpapersIfNeeded()
         guard ConfigStore.shared.config.enabled else { return }
-        ensureActiveSpaceShells()
-        // Re-verify briefly after the Space transition animation settles (fullscreen backdrop updates)
+        ensureActiveSpaceShells(forceScan: true)
+        // Re-verify briefly after the Space transition animation settles (reuses cached window list)
         spaceConfirmWork?.cancel()
         let confirm = DispatchWorkItem { [weak self] in
             guard let self, ConfigStore.shared.config.enabled else { return }
-            self.ensureActiveSpaceShells()
+            self.ensureActiveSpaceShells(forceScan: false)
             self.scheduleSnapshotRefresh(after: 0.25, force: false)
         }
         spaceConfirmWork = confirm
@@ -178,29 +188,6 @@ final class DesktopWallpaperManager {
         guard screenIndex < rigs.count else { return nil }
         let rig = rigs[screenIndex]
         return rig.metalView.isPaused ? nil : rig.activeShell
-    }
-
-    /// Captures the top `barHeight` points of the live wallpaper from AuraEQ's own renderer.
-    /// No ScreenCaptureKit / Screen Recording permission needed.
-    func captureTopStrip(barHeight: CGFloat, scale: CGFloat, _ completion: @escaping (CGImage?) -> Void) {
-        guard let rig = rigs.first, !rig.metalView.isPaused, let shell = rig.activeShell else {
-            completion(nil)
-            return
-        }
-        let preset = ConfigStore.shared.config.wallpaperPreset
-        if preset == .transparent {
-            completion(nil)
-            return
-        }
-        if preset == .hexDesk {
-            rig.hexDeskWebView.captureTopStrip(heightPixels: max(1, Int((barHeight * scale).rounded())), completion)
-            return
-        }
-        rig.metalView.captureNextFrame(maxWidth: 960) { img in
-            let ratio = CGFloat(img.width) / max(1, shell.frame.width)
-            let stripH = max(1, min(img.height, Int((barHeight * ratio).rounded())))
-            completion(img.cropping(to: CGRect(x: 0, y: 0, width: img.width, height: stripH)))
-        }
     }
 
     private func desktopLevel() -> NSWindow.Level {
@@ -223,7 +210,7 @@ final class DesktopWallpaperManager {
                     shell.setFrame(frame, display: true)
                 }
                 shell.isOpaque = opaqueBg
-                shell.backgroundColor = opaqueBg ? .black : .clear
+                shell.backgroundColor = opaqueBg ? TopEdgeFadeView.solidColor(isLight: cfg.hexLightMode) : .clear
             }
             if let root = rig.activeShell?.contentView {
                 rig.liveContainer.frame = root.bounds
@@ -275,7 +262,7 @@ final class DesktopWallpaperManager {
         win.level = desktopLevel()
         win.colorSpace = .sRGB
         win.isOpaque = opaqueBg
-        win.backgroundColor = opaqueBg ? .black : .clear
+        win.backgroundColor = opaqueBg ? TopEdgeFadeView.solidColor(isLight: cfg.hexLightMode) : .clear
         win.hasShadow = false
         win.ignoresMouseEvents = true
         // Space-bound (no .canJoinAllSpaces): macOS slides each shell smoothly with its own Space!
@@ -344,13 +331,18 @@ final class DesktopWallpaperManager {
 
     /// Ensures each normal Desktop Space hosts the display's shared live renderer,
     /// while completely ignoring Fullscreen App Spaces (no shell window, Metal & overlay paused).
-    private func ensureActiveSpaceShells() {
+    private func ensureActiveSpaceShells(forceScan: Bool = true) {
         let cfg = ConfigStore.shared.config
         guard cfg.enabled else { return }
         let screens = NSScreen.screens
         let count = min(rigs.count, screens.count)
         let primaryMaxY = screens.first?.frame.maxY ?? 0
-        let onScreenWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        let now = CACurrentMediaTime()
+        if forceScan || now - lastWindowScanAt > 0.15 {
+            cachedOnScreenWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            lastWindowScanAt = now
+        }
+        let onScreenWindows = cachedOnScreenWindows
 
         for i in 0..<count {
             let rig = rigs[i]
@@ -419,12 +411,14 @@ final class DesktopWallpaperManager {
         if cfg.enabled {
             AudioTapEngine.shared.start()
             for rig in rigs {
+                rig.topFadeView.isHidden = !opaqueBg
+                rig.topFadeView.isLight = cfg.hexLightMode
                 if !opaqueBg {
                     rig.sharedSnapshot = nil
                 }
                 for shell in rig.shells {
                     shell.isOpaque = opaqueBg
-                    shell.backgroundColor = opaqueBg ? .black : .clear
+                    shell.backgroundColor = opaqueBg ? TopEdgeFadeView.solidColor(isLight: cfg.hexLightMode) : .clear
                     shell.contentView?.layer?.contents = opaqueBg ? rig.sharedSnapshot : nil
                     shell.orderBack(nil)
                 }
@@ -459,21 +453,36 @@ final class DesktopWallpaperManager {
         let cfg = ConfigStore.shared.config
         guard cfg.enabled, cfg.wallpaperPreset != .transparent else { return }
         let now = CACurrentMediaTime()
+        let preset = cfg.wallpaperPreset
 
         for rig in rigs {
             guard !rig.metalView.isPaused else { continue }
-            if !force && rig.sharedSnapshot != nil && (now - rig.lastSnapshotAt) < 3.0 {
+            if !force && rig.sharedSnapshot != nil && (now - rig.lastSnapshotAt) < 5.0 {
                 continue
             }
-            rig.lastSnapshotAt = now
-            rig.metalView.captureNextFrame(maxWidth: 960) { [weak rig] image in
+            let apply: (CGImage?) -> Void = { [weak rig] image in
                 DispatchQueue.main.async {
-                    guard let rig, ConfigStore.shared.config.wallpaperPreset != .transparent else { return }
+                    guard let rig, ConfigStore.shared.config.wallpaperPreset != .transparent, let image else { return }
+                    rig.lastSnapshotAt = CACurrentMediaTime()
                     rig.sharedSnapshot = image
                     for shell in rig.shells {
                         shell.contentView?.layer?.contents = image
                     }
                 }
+            }
+            if preset == .hexDesk {
+                rig.hexDeskWebView.captureFullFrame(maxWidth: 800) { image in
+                    if let image {
+                        apply(image)
+                    } else if force, ConfigStore.shared.config.enabled, self.snapshotRetryCount < 6 {
+                        // WKWebView may not have finished loading on the very first attempt.
+                        self.snapshotRetryCount += 1
+                        self.scheduleSnapshotRefresh(after: 0.4, force: true)
+                    }
+                }
+            } else {
+                rig.lastSnapshotAt = now
+                rig.metalView.captureNextFrame(maxWidth: 800) { image in apply(image) }
             }
         }
     }
@@ -545,5 +554,41 @@ final class DesktopWallpaperManager {
             rig.subwooferWebView.update(snapshot: snap, cfg: cfg, now: now)
             rig.overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
         }
+    }
+}
+
+/// Static top-edge dissolve: the live wallpaper fades into a solid colour across the menu bar
+/// height, so the menu bar panel can paint that same solid colour with ZERO frame capture.
+final class TopEdgeFadeView: NSView {
+    var isLight: Bool = false { didSet { if isLight != oldValue { needsDisplay = true } } }
+
+    static func solidColor(isLight: Bool) -> NSColor {
+        isLight
+            ? NSColor(srgbRed: 158.0 / 255.0, green: 168.0 / 255.0, blue: 184.0 / 255.0, alpha: 1)
+            : NSColor(srgbRed: 7.0 / 255.0, green: 8.0 / 255.0, blue: 12.0 / 255.0, alpha: 1)
+    }
+
+    override var isOpaque: Bool { false }
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let c = Self.solidColor(isLight: isLight).cgColor
+        let fadeHeight = min(bounds.height, 150)
+        let colors = [
+            c.copy(alpha: 1)!,
+            c.copy(alpha: 1)!,
+            c.copy(alpha: 0.55)!,
+            c.copy(alpha: 0)!
+        ] as CFArray
+        let locations: [CGFloat] = [0, 0.17, 0.48, 1.0]
+        guard let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                    colors: colors, locations: locations) else { return }
+        // CGContext origin is bottom-left: y = bounds.height is the top edge of the screen.
+        let h = bounds.height
+        ctx.drawLinearGradient(grad,
+                               start: CGPoint(x: 0, y: h),
+                               end: CGPoint(x: 0, y: h - fadeHeight),
+                               options: [])
     }
 }
