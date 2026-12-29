@@ -15,7 +15,6 @@ final class DesktopWallpaperManager {
     private final class DisplayRig {
         let liveContainer: NSView
         let metalView: MetalWallpaperView
-        var subwooferWebView: SubwooferWebView?
         let topFadeView: TopEdgeFadeView
         let overlayView: VisualizerOverlayView
         var shells: [NSWindow] = []
@@ -54,27 +53,12 @@ final class DesktopWallpaperManager {
         }
 
         func syncWebViews(enabled: Bool, preset: WallpaperPreset, style: VisualizerStyle) {
-            let needSub = enabled && style == .subwoofer
-            if needSub {
-                if subwooferWebView == nil {
-                    let subWeb = SubwooferWebView(frame: liveContainer.bounds)
-                    subWeb.autoresizingMask = [.width, .height]
-                    liveContainer.addSubview(subWeb, positioned: .below, relativeTo: topFadeView)
-                    subwooferWebView = subWeb
-                }
-                subwooferWebView?.isHidden = false
-                subwooferWebView?.setPaused(!isLiveActive)
-            } else if let sub = subwooferWebView {
-                sub.setPaused(true)
-                sub.removeFromSuperview()
-                subwooferWebView = nil
-            }
+            // Both hexDesk and subwoofer now render in 100% native Metal (zero WebKit processes).
         }
 
         func setLiveActive(_ active: Bool, cfg: AuraConfig) {
             isLiveActive = active
             metalView.isPaused = !active
-            subwooferWebView?.setPaused(!active)
         }
     }
 
@@ -558,7 +542,6 @@ final class DesktopWallpaperManager {
             if !rig.metalView.isPaused {
                 rig.metalView.currentSnapshot = snap
             }
-            rig.subwooferWebView?.update(snapshot: snap, cfg: cfg, now: now)
             rig.overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
         }
     }

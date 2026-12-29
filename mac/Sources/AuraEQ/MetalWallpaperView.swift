@@ -764,6 +764,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var pipelineState: MTLRenderPipelineState?
     private var meshPipelineState: MTLRenderPipelineState?
     var hexDeskRenderer: HexDeskRenderer?
+    var subwooferRenderer: SubwooferRenderer?
     private let meshVertCount = 48 * 54 * 6
     private var meshTravel: Float = 0
 
@@ -831,6 +832,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             self.smokeSimPipeline = shared.smokeSimPipeline
         }
         self.hexDeskRenderer = HexDeskRenderer(device: device, pixelFormat: colorPixelFormat)
+        self.subwooferRenderer = SubwooferRenderer(device: device, pixelFormat: colorPixelFormat)
     }
 
     private func ensureSmokeTextures(device: MTLDevice) {
@@ -972,12 +974,12 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
         }
 
         // Dynamic opacity: let macOS bypass WindowServer alpha compositing for opaque wallpapers
-        let wantOpaque = (cfg.wallpaperPreset != .transparent && cfg.opacity >= 0.999)
+        let wantOpaque = ((cfg.style == .subwoofer || cfg.wallpaperPreset != .transparent) && cfg.opacity >= 0.999)
         if let metalLayer = self.layer as? CAMetalLayer, metalLayer.isOpaque != wantOpaque {
             metalLayer.isOpaque = wantOpaque
         }
         let hexTime = Float(now - startTime)
-        let useHexClear = (cfg.wallpaperPreset == .hexDesk && wantOpaque && hexDeskRenderer != nil)
+        let useHexClear = (cfg.style != .subwoofer && cfg.wallpaperPreset == .hexDesk && wantOpaque && hexDeskRenderer != nil)
         if useHexClear, let hexDeskRenderer {
             rpd.colorAttachments[0].loadAction = .clear
             rpd.colorAttachments[0].clearColor = hexDeskRenderer.bgClearColor(time: hexTime, cfg: cfg)
@@ -1010,7 +1012,17 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             pad: SIMD2<Float>(themeId, 0)
         )
 
-        if cfg.wallpaperPreset == .hexDesk, let hexDeskRenderer {
+        if cfg.style == .subwoofer, let subwooferRenderer {
+            let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+            subwooferRenderer.encode(
+                into: encoder,
+                drawableSize: uniforms.resolution,
+                backingScale: scale,
+                dt: dt,
+                snapshot: currentSnapshot,
+                cfg: cfg
+            )
+        } else if cfg.wallpaperPreset == .hexDesk, let hexDeskRenderer {
             let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
             hexDeskRenderer.encode(
                 into: encoder,
@@ -1085,7 +1097,17 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                 if let capEnc = cmdBuf.makeRenderCommandEncoder(descriptor: capRPD) {
                     var capUniforms = uniforms
                     capUniforms.resolution = SIMD2<Float>(Float(capW), Float(capH))
-                    if cfg.wallpaperPreset == .hexDesk, let hexDeskRenderer {
+                    if cfg.style == .subwoofer, let subwooferRenderer {
+                        let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+                        subwooferRenderer.encode(
+                            into: capEnc,
+                            drawableSize: capUniforms.resolution,
+                            backingScale: scale * Float(capW) / Float(max(1, fullW)),
+                            dt: 0,
+                            snapshot: currentSnapshot,
+                            cfg: cfg
+                        )
+                    } else if cfg.wallpaperPreset == .hexDesk, let hexDeskRenderer {
                         let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
                         hexDeskRenderer.encode(
                             into: capEnc,
