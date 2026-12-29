@@ -15,7 +15,6 @@ final class DesktopWallpaperManager {
     private final class DisplayRig {
         let liveContainer: NSView
         let metalView: MetalWallpaperView
-        var hexDeskWebView: HexDeskWebView?
         var subwooferWebView: SubwooferWebView?
         let topFadeView: TopEdgeFadeView
         let overlayView: VisualizerOverlayView
@@ -55,22 +54,6 @@ final class DesktopWallpaperManager {
         }
 
         func syncWebViews(enabled: Bool, preset: WallpaperPreset, style: VisualizerStyle) {
-            let needHex = enabled && preset == .hexDesk
-            if needHex {
-                if hexDeskWebView == nil {
-                    let hexWeb = HexDeskWebView(frame: liveContainer.bounds)
-                    hexWeb.autoresizingMask = [.width, .height]
-                    liveContainer.addSubview(hexWeb, positioned: .above, relativeTo: metalView)
-                    hexDeskWebView = hexWeb
-                }
-                hexDeskWebView?.isHidden = false
-                hexDeskWebView?.setPaused(!isLiveActive)
-            } else if let hex = hexDeskWebView {
-                hex.setPaused(true)
-                hex.removeFromSuperview()
-                hexDeskWebView = nil
-            }
-
             let needSub = enabled && style == .subwoofer
             if needSub {
                 if subwooferWebView == nil {
@@ -90,8 +73,7 @@ final class DesktopWallpaperManager {
 
         func setLiveActive(_ active: Bool, cfg: AuraConfig) {
             isLiveActive = active
-            metalView.isPaused = !active || (cfg.wallpaperPreset == .hexDesk)
-            hexDeskWebView?.setPaused(!active)
+            metalView.isPaused = !active
             subwooferWebView?.setPaused(!active)
         }
     }
@@ -182,14 +164,15 @@ final class DesktopWallpaperManager {
 
         if screenIndex != lastPointerScreen {
             if let prev = lastPointerScreen, prev < rigs.count {
-                rigs[prev].hexDeskWebView?.updatePointer(nil)
+                rigs[prev].metalView.hexDeskRenderer?.updatePointer(nil, viewHeight: rigs[prev].metalView.bounds.height)
             }
             lastPointerScreen = screenIndex
         }
         guard let idx = screenIndex, idx < rigs.count else { return }
         let origin = screens[idx].frame.origin
-        rigs[idx].hexDeskWebView?.updatePointer(
-            NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        rigs[idx].metalView.hexDeskRenderer?.updatePointer(
+            NSPoint(x: point.x - origin.x, y: point.y - origin.y),
+            viewHeight: rigs[idx].metalView.bounds.height
         )
     }
 
@@ -489,7 +472,6 @@ final class DesktopWallpaperManager {
         let cfg = ConfigStore.shared.config
         guard cfg.enabled, cfg.wallpaperPreset != .transparent else { return }
         let now = CACurrentMediaTime()
-        let preset = cfg.wallpaperPreset
 
         for rig in rigs {
             guard rig.isLiveActive else { continue }
@@ -506,20 +488,8 @@ final class DesktopWallpaperManager {
                     }
                 }
             }
-            if preset == .hexDesk, let hexWeb = rig.hexDeskWebView {
-                hexWeb.captureFullFrame(maxWidth: 800) { image in
-                    if let image {
-                        apply(image)
-                    } else if force, ConfigStore.shared.config.enabled, self.snapshotRetryCount < 6 {
-                        // WKWebView may not have finished loading on the very first attempt.
-                        self.snapshotRetryCount += 1
-                        self.scheduleSnapshotRefresh(after: 0.4, force: true)
-                    }
-                }
-            } else {
-                rig.lastSnapshotAt = now
-                rig.metalView.captureNextFrame(maxWidth: 800) { image in apply(image) }
-            }
+            rig.lastSnapshotAt = now
+            rig.metalView.captureNextFrame(maxWidth: 800) { image in apply(image) }
         }
     }
 
@@ -588,7 +558,6 @@ final class DesktopWallpaperManager {
             if !rig.metalView.isPaused {
                 rig.metalView.currentSnapshot = snap
             }
-            rig.hexDeskWebView?.update(snapshot: snap, cfg: cfg, now: now)
             rig.subwooferWebView?.update(snapshot: snap, cfg: cfg, now: now)
             rig.overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
         }

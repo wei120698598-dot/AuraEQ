@@ -763,6 +763,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
     private var meshPipelineState: MTLRenderPipelineState?
+    var hexDeskRenderer: HexDeskRenderer?
     private let meshVertCount = 48 * 54 * 6
     private var meshTravel: Float = 0
 
@@ -829,6 +830,7 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             self.meshPipelineState = shared.meshPipelineState
             self.smokeSimPipeline = shared.smokeSimPipeline
         }
+        self.hexDeskRenderer = HexDeskRenderer(device: device, pixelFormat: colorPixelFormat)
     }
 
     private func ensureSmokeTextures(device: MTLDevice) {
@@ -969,6 +971,18 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             smokeTextures.removeAll()
         }
 
+        // Dynamic opacity: let macOS bypass WindowServer alpha compositing for opaque wallpapers
+        let wantOpaque = (cfg.wallpaperPreset != .transparent && cfg.opacity >= 0.999)
+        if let metalLayer = self.layer as? CAMetalLayer, metalLayer.isOpaque != wantOpaque {
+            metalLayer.isOpaque = wantOpaque
+        }
+        let hexTime = Float(now - startTime)
+        let useHexClear = (cfg.wallpaperPreset == .hexDesk && wantOpaque && hexDeskRenderer != nil)
+        if useHexClear, let hexDeskRenderer {
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].clearColor = hexDeskRenderer.bgClearColor(time: hexTime, cfg: cfg)
+        }
+
         // Step 2: Render full-resolution 5K Metal wallpaper
         guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
@@ -996,12 +1010,26 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
             pad: SIMD2<Float>(themeId, 0)
         )
 
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
-        if smokeTextures.count == 2 {
-            encoder.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
+        if cfg.wallpaperPreset == .hexDesk, let hexDeskRenderer {
+            let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+            hexDeskRenderer.encode(
+                into: encoder,
+                drawableSize: uniforms.resolution,
+                backingScale: scale,
+                time: uniforms.time,
+                dt: dt,
+                snapshot: currentSnapshot,
+                cfg: cfg,
+                skipBgClear: useHexClear
+            )
+        } else {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+            if smokeTextures.count == 2 {
+                encoder.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
 
         // Step 3: 100% GPU-computed 3D Displaced Triangulated Wireframe Tunnel (0 CPU trig, 0 vertex buffer!)
         var meshU = MeshTunnelUniforms(
@@ -1049,18 +1077,34 @@ final class MetalWallpaperView: MTKView, MTKViewDelegate {
                 let capRPD = MTLRenderPassDescriptor()
                 capRPD.colorAttachments[0].texture = capTex
                 capRPD.colorAttachments[0].loadAction = .clear
-                capRPD.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                capRPD.colorAttachments[0].clearColor = useHexClear
+                    ? (hexDeskRenderer?.bgClearColor(time: hexTime, cfg: cfg) ?? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
+                    : MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
                 capRPD.colorAttachments[0].storeAction = .store
 
                 if let capEnc = cmdBuf.makeRenderCommandEncoder(descriptor: capRPD) {
                     var capUniforms = uniforms
                     capUniforms.resolution = SIMD2<Float>(Float(capW), Float(capH))
-                    capEnc.setRenderPipelineState(pipeline)
-                    capEnc.setFragmentBytes(&capUniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
-                    if smokeTextures.count == 2 {
-                        capEnc.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
+                    if cfg.wallpaperPreset == .hexDesk, let hexDeskRenderer {
+                        let scale = Float(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+                        hexDeskRenderer.encode(
+                            into: capEnc,
+                            drawableSize: capUniforms.resolution,
+                            backingScale: scale * Float(capW) / Float(max(1, fullW)),
+                            time: capUniforms.time,
+                            dt: 0,
+                            snapshot: currentSnapshot,
+                            cfg: cfg,
+                            skipBgClear: useHexClear
+                        )
+                    } else {
+                        capEnc.setRenderPipelineState(pipeline)
+                        capEnc.setFragmentBytes(&capUniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+                        if smokeTextures.count == 2 {
+                            capEnc.setFragmentTexture(smokeTextures[smokeIdx], index: 0)
+                        }
+                        capEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
                     }
-                    capEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
 
                     if cfg.wallpaperPreset == .meshTunnel, let meshPipe = meshPipelineState {
                         capEnc.setRenderPipelineState(meshPipe)
