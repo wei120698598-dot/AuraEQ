@@ -192,7 +192,7 @@ final class VisualizerOverlayView: NSView {
         let targetFade: CGFloat = lyricsActive ? 1.0 : 0.0
         lyricFade += (targetFade - lyricFade) * min(1.0, CGFloat(dt) * 6.5)
 
-        // Subwoofer style is rendered by SubwooferWebView (exact HTML5 Canvas v9); skip CoreGraphics visualizer pass
+        // Subwoofer style is rendered by native Metal SubwooferRenderer; skip CoreGraphics visualizer pass
         let hasVisualizer = (cfg.style != .off && cfg.style != .subwoofer && snapshot.activeFade > 0.01)
         let hasLyrics = (cfg.showLyrics && lyricFade > 0.01 && (!lyricText.isEmpty || !lyricParticles.isEmpty))
         let hasNebulaStars = (cfg.wallpaperPreset == .alpine)
