@@ -8,6 +8,7 @@ final class SubwooferWebView: NSView {
     private var isLoaded = false
     private var lastPushAt: CFTimeInterval = 0
     private var lastStyleActive = false
+    private var isLoopPaused = false
 
     override init(frame frameRect: NSRect) {
         let cfg = WKWebViewConfiguration()
@@ -32,14 +33,22 @@ final class SubwooferWebView: NSView {
         fatalError("init(coder:) not implemented")
     }
 
+    func setPaused(_ paused: Bool) {
+        guard paused != isLoopPaused else { return }
+        isLoopPaused = paused
+        guard isLoaded else { return }
+        webView.evaluateJavaScript("window.__auraSetPaused&&window.__auraSetPaused(\(paused ? "true" : "false"));", completionHandler: nil)
+    }
+
     func update(snapshot: AudioSnapshot, cfg: AuraConfig, now: CFTimeInterval) {
         let active = cfg.enabled && cfg.style == .subwoofer
         if active != lastStyleActive {
             lastStyleActive = active
             isHidden = !active
+            setPaused(!active)
             if !active { return }
         }
-        guard active, isLoaded else { return }
+        guard active, isLoaded, !isLoopPaused else { return }
         guard (now - lastPushAt) >= (1.0 / 32.0) else { return }
         lastPushAt = now
 
@@ -281,7 +290,31 @@ private extension SubwooferWebView {
       let bassAvg = 0.35;
       let energySmooth = 0.0;
 
+      let rafPaused = false;
+      let rafId = 0;
+      let lastRenderMs = 0;
+
+      window.__auraSetPaused = (p) => {
+        const next = !!p;
+        if (next === rafPaused) return;
+        rafPaused = next;
+        if (rafPaused) {
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        } else if (!rafId) {
+          lastRenderMs = 0;
+          last = performance.now();
+          rafId = requestAnimationFrame(frame);
+        }
+      };
+
       function frame(now) {
+        rafId = 0;
+        if (rafPaused) return;
+        if (lastRenderMs && (now - lastRenderMs) < 31.5) {
+          rafId = requestAnimationFrame(frame);
+          return;
+        }
+        lastRenderMs = now;
         const dt = Math.min(0.05, (now - lastT) / 1000);
         lastT = now;
         time += dt;
@@ -595,10 +628,10 @@ private extension SubwooferWebView {
         }
         ctx.restore();
 
-        requestAnimationFrame(frame);
+        rafId = requestAnimationFrame(frame);
       }
 
-      requestAnimationFrame(frame);
+      rafId = requestAnimationFrame(frame);
     })();
     </script>
     </body>

@@ -11,6 +11,8 @@ final class HexDeskWebView: NSView {
     private var lastPushAt: CFTimeInterval = 0
     private var lastPointerAt: CFTimeInterval = 0
     private var lastActive = false
+    private var isLoopPaused = false
+    private var lastSentIdleKey = ""
 
     override init(frame frameRect: NSRect) {
         let cfg = WKWebViewConfiguration()
@@ -35,14 +37,22 @@ final class HexDeskWebView: NSView {
         fatalError("init(coder:) not implemented")
     }
 
+    func setPaused(_ paused: Bool) {
+        guard paused != isLoopPaused else { return }
+        isLoopPaused = paused
+        guard isLoaded else { return }
+        webView.evaluateJavaScript("window.__auraSetPaused&&window.__auraSetPaused(\(paused ? "true" : "false"));", completionHandler: nil)
+    }
+
     func update(snapshot: AudioSnapshot, cfg: AuraConfig, now: CFTimeInterval) {
         let active = cfg.enabled && cfg.wallpaperPreset == .hexDesk
         if active != lastActive {
             lastActive = active
             isHidden = !active
+            setPaused(!active)
             if !active { return }
         }
-        guard active, isLoaded else { return }
+        guard active, isLoaded, !isLoopPaused else { return }
         guard (now - lastPushAt) >= (1.0 / 32.0) else { return }
         lastPushAt = now
 
@@ -55,15 +65,34 @@ final class HexDeskWebView: NSView {
         case .ice: themeKey = "cyan"
         }
 
+        let adj = cfg.adjustments(for: .hexDesk)
+        let effGlow = Float(AuraConfig.mapOffset(adj.bassGlow, min: 0.35, mid: 1.05, max: 1.45))
+
+        // When silent/idle and settings haven't changed, skip Swift -> JS bridge calls completely
+        if snapshot.activeFade < 0.01 {
+            let idleKey = String(
+                format: "%@_%d_%.3f_%.3f_%.3f_%.3f",
+                themeKey, cfg.hexLightMode ? 1 : 0,
+                Float(cfg.sensitivity), Float(cfg.bassGlow), effGlow, Float(cfg.opacity)
+            )
+            if idleKey == lastSentIdleKey { return }
+            lastSentIdleKey = idleKey
+            let js = String(
+                format: "window.__auraUpdate&&window.__auraUpdate(0,0,0,0,'%@',%d,%.3f,%.3f,%.3f,%.3f,[]);",
+                themeKey, cfg.hexLightMode ? 1 : 0,
+                Float(cfg.sensitivity), Float(cfg.bassGlow), effGlow, Float(cfg.opacity)
+            )
+            webView.evaluateJavaScript(js, completionHandler: nil)
+            return
+        }
+        lastSentIdleKey = ""
+
         var bandParts = [String]()
         bandParts.reserveCapacity(48)
         for i in 0..<48 {
             bandParts.append(String(format: "%.2f", snapshot.bands[i]))
         }
         let bandsJS = "[\(bandParts.joined(separator: ","))]"
-
-        let adj = cfg.adjustments(for: .hexDesk)
-        let effGlow = Float(AuraConfig.mapOffset(adj.bassGlow, min: 0.35, mid: 1.05, max: 1.45))
 
         let js = String(
             format: "window.__auraUpdate&&window.__auraUpdate(%.3f,%.3f,%.3f,%.3f,'%@',%d,%.3f,%.3f,%.3f,%.3f,%@);",
@@ -391,6 +420,7 @@ private extension HexDeskWebView {
               tiles.push({
                 col, row, cx, cy,
                 tone: (rnd - 0.5) * 6,
+                toneIdx: rnd < 0.33 ? 0 : (rnd < 0.67 ? 1 : 2),
                 phase: rnd2 * Math.PI * 2,
                 bandIndex: Math.floor(rnd3 * 24),
                 gateOffset: (rnd - 0.5) * 0.30,
@@ -427,11 +457,166 @@ private extension HexDeskWebView {
           return { x: x * scale, y: y * scale };
         }
 
+        // 离屏整屏静态底图缓存：仅在尺寸/主题渐变变化时重绘一次，每帧 1 次 drawImage 代替全屏几百次绘制
+        const bgCache = {
+          canvas: document.createElement('canvas'),
+          ctx: null,
+          key: ''
+        };
+        bgCache.ctx = bgCache.canvas.getContext('2d', { alpha: false });
+
+        function ensureBaseDeskCache(theme, rotRad, baseTileR) {
+          const [tr, tg, tb] = theme.tileTop;
+          const [br, bg, bb] = theme.tileBottom;
+          const key = `${state.width}x${state.height}_${state.dpr}_${theme.isLight?1:0}_${tr|0}_${tg|0}_${tb|0}_${br|0}_${bg|0}_${bb|0}_${baseTileR.toFixed(1)}`;
+          if (bgCache.key === key) return;
+          bgCache.key = key;
+
+          bgCache.canvas.width = canvas.width;
+          bgCache.canvas.height = canvas.height;
+          const bctx = bgCache.ctx;
+          bctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+          bctx.fillStyle = theme.bgBase;
+          bctx.fillRect(0, 0, state.width, state.height);
+
+          bctx.save();
+          bctx.translate(state.width * 0.5, state.height * 0.5);
+          bctx.rotate(rotRad);
+
+          const cosR = Math.cos(rotRad), sinR = Math.sin(rotRad);
+          const R = state.hexRadius;
+          const visX = state.width * 0.5 * Math.abs(cosR) + state.height * 0.5 * Math.abs(sinR) + R * 1.8 + 40;
+          const visY = state.width * 0.5 * Math.abs(sinR) + state.height * 0.5 * Math.abs(cosR) + R * 1.8 + 40;
+
+          const sw = atlas.slotW * atlas.dpr;
+          const sh = atlas.slotW * atlas.dpr;
+          for (let i = 0; i < state.tiles.length; i++) {
+            const tile = state.tiles[i];
+            if (Math.abs(tile.cx) > visX || Math.abs(tile.cy) > visY) continue;
+            const sx = tile.toneIdx * atlas.slotW * atlas.dpr;
+            bctx.drawImage(
+              atlas.canvas,
+              sx, 0, sw, sh,
+              tile.cx - atlas.halfW, tile.cy - atlas.halfW, atlas.slotW, atlas.slotW
+            );
+          }
+          bctx.restore();
+        }
+
         function traceCurvedHex(pts) {
           ctx.beginPath();
           ctx.moveTo(pts[0], pts[1]);
           for (let i = 2; i < 24; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
           ctx.closePath();
+        }
+
+        function traceHex6(pts) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0], pts[1]);
+          ctx.lineTo(pts[2], pts[3]);
+          ctx.lineTo(pts[4], pts[5]);
+          ctx.lineTo(pts[6], pts[7]);
+          ctx.lineTo(pts[8], pts[9]);
+          ctx.lineTo(pts[10], pts[11]);
+          ctx.closePath();
+        }
+
+        const HEX_VERTS = [];
+        for (let i = 0; i < 6; i++) {
+          const a = (Math.PI / 180) * (60 * i - 30);
+          HEX_VERTS.push({ cos: Math.cos(a), sin: Math.sin(a) });
+        }
+        const HEX_MIDS = [];
+        for (let i = 0; i < 6; i++) {
+          const v1 = HEX_VERTS[i], v2 = HEX_VERTS[(i + 1) % 6];
+          HEX_MIDS.push({ x: (v1.cos + v2.cos) * 0.5, y: (v1.sin + v2.sin) * 0.5 });
+        }
+
+        // 离屏 3 档色调缓存图集：静态/未鼓起砖块直接 drawImage，零 gradient 分配、画质 100% 一致
+        const atlas = {
+          canvas: document.createElement('canvas'),
+          ctx: null,
+          key: '',
+          slotW: 0,
+          halfW: 0,
+          dpr: 1
+        };
+        atlas.ctx = atlas.canvas.getContext('2d');
+
+        function ensureTileAtlas(theme, baseTileR, lightDirX, lightDirY) {
+          const [tr, tg, tb] = theme.tileTop;
+          const [br, bg, bb] = theme.tileBottom;
+          const key = `${theme.isLight?1:0}_${tr|0}_${tg|0}_${tb|0}_${br|0}_${bg|0}_${bb|0}_${baseTileR.toFixed(1)}_${state.dpr}`;
+          if (atlas.key === key) return;
+          atlas.key = key;
+
+          const slotW = Math.ceil(baseTileR * 2 + 6);
+          const halfW = slotW * 0.5;
+          atlas.slotW = slotW;
+          atlas.halfW = halfW;
+          atlas.dpr = state.dpr;
+
+          atlas.canvas.width = Math.ceil(slotW * 3 * state.dpr);
+          atlas.canvas.height = Math.ceil(slotW * state.dpr);
+          const actx = atlas.ctx;
+          actx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+          actx.clearRect(0, 0, slotW * 3, slotW);
+
+          const tones = [-2.0, 0.0, 2.0];
+          const sheenBoost = theme.isLight ? 6 : 5;
+          for (let tIdx = 0; tIdx < 3; tIdx++) {
+            const cx = tIdx * slotW + halfW;
+            const cy = halfW;
+            const lift = tones[tIdx];
+
+            const grad = actx.createRadialGradient(
+              cx + lightDirX * baseTileR * 0.35, cy + lightDirY * baseTileR * 0.35, baseTileR * 0.05,
+              cx - lightDirX * baseTileR * 0.25, cy - lightDirY * baseTileR * 0.25, baseTileR * 1.35
+            );
+            const topR = Math.max(0, Math.min(255, tr + lift + sheenBoost));
+            const topG = Math.max(0, Math.min(255, tg + lift + sheenBoost));
+            const topB = Math.max(0, Math.min(255, tb + lift + sheenBoost + 1));
+            const botR = Math.max(0, Math.min(255, br + lift * 0.72));
+            const botG = Math.max(0, Math.min(255, bg + lift * 0.72));
+            const botB = Math.max(0, Math.min(255, bb + lift * 0.72));
+            grad.addColorStop(0, `rgb(${topR|0},${topG|0},${topB|0})`);
+            grad.addColorStop(1, `rgb(${botR|0},${botG|0},${botB|0})`);
+
+            actx.beginPath();
+            for (let k = 0; k < 6; k++) {
+              const vx = cx + HEX_VERTS[k].cos * baseTileR;
+              const vy = cy + HEX_VERTS[k].sin * baseTileR;
+              if (k === 0) actx.moveTo(vx, vy);
+              else actx.lineTo(vx, vy);
+            }
+            actx.closePath();
+            actx.fillStyle = grad;
+            actx.fill();
+
+            actx.beginPath();
+            for (let k = 0; k < 6; k++) {
+              if (HEX_MIDS[k].x * lightDirX + HEX_MIDS[k].y * lightDirY > 0.08) {
+                const k2 = (k + 1) % 6;
+                actx.moveTo(cx + HEX_VERTS[k].cos * baseTileR, cy + HEX_VERTS[k].sin * baseTileR);
+                actx.lineTo(cx + HEX_VERTS[k2].cos * baseTileR, cy + HEX_VERTS[k2].sin * baseTileR);
+              }
+            }
+            actx.strokeStyle = `rgba(255,255,255,${theme.isLight ? '0.580' : '0.075'})`;
+            actx.lineWidth = 0.9;
+            actx.stroke();
+
+            actx.beginPath();
+            for (let k = 0; k < 6; k++) {
+              if (HEX_MIDS[k].x * lightDirX + HEX_MIDS[k].y * lightDirY < -0.10) {
+                const k2 = (k + 1) % 6;
+                actx.moveTo(cx + HEX_VERTS[k].cos * baseTileR, cy + HEX_VERTS[k].sin * baseTileR);
+                actx.lineTo(cx + HEX_VERTS[k2].cos * baseTileR, cy + HEX_VERTS[k2].sin * baseTileR);
+              }
+            }
+            actx.strokeStyle = theme.isLight ? 'rgba(15,23,42,0.14)' : 'rgba(0,0,0,0.42)';
+            actx.lineWidth = 0.9;
+            actx.stroke();
+          }
         }
 
         function getIdleWeights(time) {
@@ -527,12 +712,32 @@ private extension HexDeskWebView {
         function drawTile(tile, theme, lightDirX, lightDirY, lightDirZ) {
           const [gr, gg, gb] = theme.glowRGB;
           const [cr, cg, cb] = theme.coreRGB;
-          const [tr, tg, tb] = theme.tileTop;
-          const [br, bg, bb] = theme.tileBottom;
-
-          const pts = tile.pts;
           const energy = tile._energy;
           const hi = tile.bounce;
+
+          // 快速路径：未鼓起且未高亮的静态砖块直接从离屏图集 drawImage，零 gradient 创建
+          if (tile._popNorm <= 0.01 && hi <= 0.01) {
+            const sx = tile.toneIdx * atlas.slotW * atlas.dpr;
+            const sw = atlas.slotW * atlas.dpr;
+            const sh = atlas.slotW * atlas.dpr;
+            ctx.drawImage(
+              atlas.canvas,
+              sx, 0, sw, sh,
+              tile._px - atlas.halfW, tile._py - atlas.halfW, atlas.slotW, atlas.slotW
+            );
+            const edgeGlowAlpha = 0.02 + energy * 0.30;
+            if (edgeGlowAlpha > 0.045) {
+              traceHex6(tile.basePts);
+              ctx.strokeStyle = `rgba(${gr|0}, ${gg|0}, ${gb|0}, ${Math.min(0.95, edgeGlowAlpha).toFixed(3)})`;
+              ctx.lineWidth = 0.95;
+              ctx.stroke();
+            }
+            return;
+          }
+
+          const [tr, tg, tb] = theme.tileTop;
+          const [br, bg, bb] = theme.tileBottom;
+          const pts = tile.pts;
 
           const nx = -tile._gx, ny = -tile._gy, nz = 1.0;
           const invLen = 1 / Math.hypot(nx, ny, nz);
@@ -541,7 +746,6 @@ private extension HexDeskWebView {
           const popLift = Math.pow(Math.min(1.25, tile._popNorm), 1.4) * 14;
           const lift = tile.tone + slopeShade + popLift;
 
-          // 1. 细腻丝缎径向光泽基底
           const rApprox = state.hexRadius;
           const grad = ctx.createRadialGradient(
             tile._px + lightDirX * rApprox * 0.35,
@@ -569,7 +773,6 @@ private extension HexDeskWebView {
           ctx.fillStyle = grad;
           ctx.fill();
 
-          // 2. 受接缝微光染色的微妙内壁反光
           const edgeGlowAlpha = Math.min(0.95, 0.02 + energy * 0.30 + hi * 0.82);
           ctx.strokeStyle = hi > 0.15
             ? `rgba(${cr}, ${cg}, ${cb}, ${edgeGlowAlpha.toFixed(3)})`
@@ -577,13 +780,10 @@ private extension HexDeskWebView {
           ctx.lineWidth = 0.95 + hi * 1.05;
           ctx.stroke();
 
-          // 3. CNC 双重倒角：迎光面细亮边 + 背光面暗部内阴影
           ctx.beginPath();
           for (let k = 0; k < 6; k++) {
             const idx1 = k * 4, idxMid = k * 4 + 2, idx2 = ((k + 1) % 6) * 4;
-            const a1 = (Math.PI / 180) * (60 * k - 30), a2 = (Math.PI / 180) * (60 * (k + 1) - 30);
-            const midA = (a1 + a2) * 0.5;
-            if (Math.cos(midA) * lightDirX + Math.sin(midA) * lightDirY > 0.08) {
+            if (HEX_MIDS[k].x * lightDirX + HEX_MIDS[k].y * lightDirY > 0.08) {
               ctx.moveTo(pts[idx1], pts[idx1 + 1]);
               ctx.lineTo(pts[idxMid], pts[idxMid + 1]);
               ctx.lineTo(pts[idx2], pts[idx2 + 1]);
@@ -597,9 +797,7 @@ private extension HexDeskWebView {
           ctx.beginPath();
           for (let k = 0; k < 6; k++) {
             const idx1 = k * 4, idxMid = k * 4 + 2, idx2 = ((k + 1) % 6) * 4;
-            const a1 = (Math.PI / 180) * (60 * k - 30), a2 = (Math.PI / 180) * (60 * (k + 1) - 30);
-            const midA = (a1 + a2) * 0.5;
-            if (Math.cos(midA) * lightDirX + Math.sin(midA) * lightDirY < -0.10) {
+            if (HEX_MIDS[k].x * lightDirX + HEX_MIDS[k].y * lightDirY < -0.10) {
               ctx.moveTo(pts[idx1], pts[idx1 + 1]);
               ctx.lineTo(pts[idxMid], pts[idxMid + 1]);
               ctx.lineTo(pts[idx2], pts[idx2 + 1]);
@@ -610,14 +808,32 @@ private extension HexDeskWebView {
           ctx.stroke();
         }
 
-        const HEX_VERTS = [];
-        for (let i = 0; i < 6; i++) {
-          const a = (Math.PI / 180) * (60 * i - 30);
-          HEX_VERTS.push({ cos: Math.cos(a), sin: Math.sin(a) });
-        }
-
         let lastRenderTime = 0;
+        let rafPaused = false;
+        let rafId = 0;
+        let lastRenderMs = 0;
+        let lastAppliedOpacity = -1;
+
+        window.__auraSetPaused = function(p) {
+          const next = !!p;
+          if (next === rafPaused) return;
+          rafPaused = next;
+          if (rafPaused) {
+            if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+          } else if (!rafId) {
+            lastRenderMs = 0;
+            rafId = requestAnimationFrame(render);
+          }
+        };
+
         function render(now) {
+          rafId = 0;
+          if (rafPaused) return;
+          if (lastRenderMs && (now - lastRenderMs) < 31.5) {
+            rafId = requestAnimationFrame(render);
+            return;
+          }
+          lastRenderMs = now;
           const time = now * 0.001;
           const dt = lastRenderTime ? Math.min(0.05, Math.max(0.001, time - lastRenderTime)) : 0.016;
           lastRenderTime = time;
@@ -625,9 +841,6 @@ private extension HexDeskWebView {
           const idleW = getIdleWeights(time);
 
           updateAudioEnvelope(time, dt);
-
-          ctx.fillStyle = theme.bgBase;
-          ctx.fillRect(0, 0, state.width, state.height);
 
           const [gr, gg, gb] = theme.glowRGB;
           const [cr, cg, cb] = theme.coreRGB;
@@ -640,6 +853,10 @@ private extension HexDeskWebView {
           const lightDirX = Math.cos(lAngle) * 0.72;
           const lightDirY = Math.sin(lAngle) * 0.72;
           const lightDirZ = 0.69;
+
+          ensureTileAtlas(theme, baseTileR, lightDirX, lightDirY);
+          ensureBaseDeskCache(theme, rotRad, baseTileR);
+          ctx.drawImage(bgCache.canvas, 0, 0, state.width, state.height);
 
           ctx.save();
           ctx.translate(state.width * 0.5, state.height * 0.5);
@@ -735,21 +952,25 @@ private extension HexDeskWebView {
 
             const pts = tile.pts;
             const rLocal = baseTileR;
-            for (let k = 0; k < 6; k++) {
-              const v1 = HEX_VERTS[k], v2 = HEX_VERTS[(k + 1) % 6];
-              const pv = projectPoint(tile.cx + v1.cos * rLocal, tile.cy + v1.sin * rLocal, hTile);
-              pts[k * 4] = pv.x; pts[k * 4 + 1] = pv.y;
+            if (hTile > 0.01) {
+              for (let k = 0; k < 6; k++) {
+                const v1 = HEX_VERTS[k], v2 = HEX_VERTS[(k + 1) % 6];
+                const pv = projectPoint(tile.cx + v1.cos * rLocal, tile.cy + v1.sin * rLocal, hTile);
+                pts[k * 4] = pv.x; pts[k * 4 + 1] = pv.y;
 
-              const pm = projectPoint(
-                tile.cx + (v1.cos + v2.cos) * 0.5 * rLocal,
-                tile.cy + (v1.sin + v2.sin) * 0.5 * rLocal,
-                hTile
-              );
-              pts[k * 4 + 2] = pm.x; pts[k * 4 + 3] = pm.y;
+                const pm = projectPoint(
+                  tile.cx + (v1.cos + v2.cos) * 0.5 * rLocal,
+                  tile.cy + (v1.sin + v2.sin) * 0.5 * rLocal,
+                  hTile
+                );
+                pts[k * 4 + 2] = pm.x; pts[k * 4 + 3] = pm.y;
+              }
             }
 
             tile._energy = getGlowAt(tile.cx, tile.cy, time, tile.phase, tile._popNorm, tile.bounce, idleW, sparkleSpot);
-            sortedTiles.push(tile);
+            if (tile._energy > 0.08 || tile._popNorm > 0.01 || tile.bounce > 0.01) {
+              sortedTiles.push(tile);
+            }
           }
 
           ctx.save();
@@ -760,12 +981,13 @@ private extension HexDeskWebView {
             const energy = tile._energy;
             if (energy <= 0.02) continue;
 
-            traceCurvedHex(tile.pts);
-            ctx.strokeStyle = `rgba(${gr}, ${gg}, ${gb}, ${Math.min(0.68, energy * 0.44).toFixed(3)})`;
+            if (tile._popNorm > 0.01) traceCurvedHex(tile.pts);
+            else traceHex6(tile.basePts);
+            ctx.strokeStyle = `rgba(${gr|0}, ${gg|0}, ${gb|0}, ${Math.min(0.68, energy * 0.44).toFixed(3)})`;
             ctx.lineWidth = state.seamGap + 5.0 + tile._popNorm * 3.5 + tile.bounce * 4;
             ctx.stroke();
 
-            ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${Math.min(0.98, energy * 0.72).toFixed(3)})`;
+            ctx.strokeStyle = `rgba(${cr|0}, ${cg|0}, ${cb|0}, ${Math.min(0.98, energy * 0.72).toFixed(3)})`;
             ctx.lineWidth = Math.max(1, state.seamGap * 0.78);
             ctx.stroke();
           }
@@ -793,13 +1015,16 @@ private extension HexDeskWebView {
           ctx.fillStyle = vignette;
           ctx.fillRect(0, 0, state.width, state.height);
 
-          canvas.style.opacity = state.opacity;
-          requestAnimationFrame(render);
+          if (state.opacity !== lastAppliedOpacity) {
+            lastAppliedOpacity = state.opacity;
+            canvas.style.opacity = state.opacity;
+          }
+          rafId = requestAnimationFrame(render);
         }
 
         window.addEventListener('resize', resize);
         resize();
-        requestAnimationFrame(render);
+        rafId = requestAnimationFrame(render);
       </script>
     </body>
     </html>

@@ -15,14 +15,15 @@ final class DesktopWallpaperManager {
     private final class DisplayRig {
         let liveContainer: NSView
         let metalView: MetalWallpaperView
-        let hexDeskWebView: HexDeskWebView
-        let subwooferWebView: SubwooferWebView
+        var hexDeskWebView: HexDeskWebView?
+        var subwooferWebView: SubwooferWebView?
         let topFadeView: TopEdgeFadeView
         let overlayView: VisualizerOverlayView
         var shells: [NSWindow] = []
         weak var activeShell: NSWindow?
         var sharedSnapshot: CGImage?
         var lastSnapshotAt: CFTimeInterval = 0
+        var isLiveActive: Bool = false
 
         init(frame: NSRect) {
             let size = frame.size
@@ -33,14 +34,6 @@ final class DesktopWallpaperManager {
             let metal = MetalWallpaperView(frame: container.bounds)
             metal.autoresizingMask = [.width, .height]
 
-            let hexWeb = HexDeskWebView(frame: container.bounds)
-            hexWeb.autoresizingMask = [.width, .height]
-            hexWeb.isHidden = (ConfigStore.shared.config.wallpaperPreset != .hexDesk)
-
-            let subWeb = SubwooferWebView(frame: container.bounds)
-            subWeb.autoresizingMask = [.width, .height]
-            subWeb.isHidden = (ConfigStore.shared.config.style != .subwoofer)
-
             let fade = TopEdgeFadeView(frame: container.bounds)
             fade.autoresizingMask = [.width, .height]
             fade.isHidden = (ConfigStore.shared.config.wallpaperPreset == .transparent)
@@ -49,17 +42,57 @@ final class DesktopWallpaperManager {
             overlay.autoresizingMask = [.width, .height]
 
             container.addSubview(metal)
-            container.addSubview(hexWeb)
-            container.addSubview(subWeb)
             container.addSubview(fade)
             container.addSubview(overlay)
 
             self.liveContainer = container
             self.metalView = metal
-            self.hexDeskWebView = hexWeb
-            self.subwooferWebView = subWeb
             self.topFadeView = fade
             self.overlayView = overlay
+
+            let cfg = ConfigStore.shared.config
+            syncWebViews(enabled: cfg.enabled, preset: cfg.wallpaperPreset, style: cfg.style)
+        }
+
+        func syncWebViews(enabled: Bool, preset: WallpaperPreset, style: VisualizerStyle) {
+            let needHex = enabled && preset == .hexDesk
+            if needHex {
+                if hexDeskWebView == nil {
+                    let hexWeb = HexDeskWebView(frame: liveContainer.bounds)
+                    hexWeb.autoresizingMask = [.width, .height]
+                    liveContainer.addSubview(hexWeb, positioned: .above, relativeTo: metalView)
+                    hexDeskWebView = hexWeb
+                }
+                hexDeskWebView?.isHidden = false
+                hexDeskWebView?.setPaused(!isLiveActive)
+            } else if let hex = hexDeskWebView {
+                hex.setPaused(true)
+                hex.removeFromSuperview()
+                hexDeskWebView = nil
+            }
+
+            let needSub = enabled && style == .subwoofer
+            if needSub {
+                if subwooferWebView == nil {
+                    let subWeb = SubwooferWebView(frame: liveContainer.bounds)
+                    subWeb.autoresizingMask = [.width, .height]
+                    liveContainer.addSubview(subWeb, positioned: .below, relativeTo: topFadeView)
+                    subwooferWebView = subWeb
+                }
+                subwooferWebView?.isHidden = false
+                subwooferWebView?.setPaused(!isLiveActive)
+            } else if let sub = subwooferWebView {
+                sub.setPaused(true)
+                sub.removeFromSuperview()
+                subwooferWebView = nil
+            }
+        }
+
+        func setLiveActive(_ active: Bool, cfg: AuraConfig) {
+            isLiveActive = active
+            metalView.isPaused = !active || (cfg.wallpaperPreset == .hexDesk)
+            hexDeskWebView?.setPaused(!active)
+            subwooferWebView?.setPaused(!active)
         }
     }
 
@@ -149,13 +182,13 @@ final class DesktopWallpaperManager {
 
         if screenIndex != lastPointerScreen {
             if let prev = lastPointerScreen, prev < rigs.count {
-                rigs[prev].hexDeskWebView.updatePointer(nil)
+                rigs[prev].hexDeskWebView?.updatePointer(nil)
             }
             lastPointerScreen = screenIndex
         }
         guard let idx = screenIndex, idx < rigs.count else { return }
         let origin = screens[idx].frame.origin
-        rigs[idx].hexDeskWebView.updatePointer(
+        rigs[idx].hexDeskWebView?.updatePointer(
             NSPoint(x: point.x - origin.x, y: point.y - origin.y)
         )
     }
@@ -187,7 +220,7 @@ final class DesktopWallpaperManager {
     func activeShellWindow(for screenIndex: Int) -> NSWindow? {
         guard screenIndex < rigs.count else { return nil }
         let rig = rigs[screenIndex]
-        return rig.metalView.isPaused ? nil : rig.activeShell
+        return rig.isLiveActive ? rig.activeShell : nil
     }
 
     private func desktopLevel() -> NSWindow.Level {
@@ -221,7 +254,7 @@ final class DesktopWallpaperManager {
         if rigs.count > screens.count {
             for i in screens.count..<rigs.count {
                 let rig = rigs[i]
-                rig.metalView.isPaused = true
+                rig.setLiveActive(false, cfg: cfg)
                 rig.liveContainer.removeFromSuperview()
                 for shell in rig.shells {
                     shell.orderOut(nil)
@@ -245,7 +278,7 @@ final class DesktopWallpaperManager {
                         song: lastLyricSong
                     )
                 }
-                rig.metalView.isPaused = !cfg.enabled
+                rig.setLiveActive(cfg.enabled, cfg: cfg)
                 rigs.append(rig)
             }
         }
@@ -351,7 +384,7 @@ final class DesktopWallpaperManager {
 
             // Completely skip displays currently showing a Fullscreen App Space
             if isFullscreenSpace(on: screen, windows: onScreenWindows, primaryMaxY: primaryMaxY) {
-                rig.metalView.isPaused = true
+                rig.setLiveActive(false, cfg: cfg)
                 rig.overlayView.isHidden = true
                 rig.overlayView.layer?.contents = nil
                 // Clean up any stray shell that might have landed on this fullscreen Space
@@ -382,7 +415,7 @@ final class DesktopWallpaperManager {
                     target.setFrame(frame, display: true)
                 }
                 attachLiveRenderer(of: rig, to: target)
-                rig.metalView.isPaused = false
+                rig.setLiveActive(true, cfg: cfg)
                 target.orderBack(nil)
             } else {
                 // First time visiting this normal Desktop Space: create a lightweight Space-bound shell
@@ -392,12 +425,12 @@ final class DesktopWallpaperManager {
                 if newShell.isOnActiveSpace {
                     rig.shells.append(newShell)
                     attachLiveRenderer(of: rig, to: newShell)
-                    rig.metalView.isPaused = false
-                    rig.metalView.draw()
+                    rig.setLiveActive(true, cfg: cfg)
+                    if !rig.metalView.isPaused { rig.metalView.draw() }
                     newShell.orderBack(nil)
                 } else {
                     newShell.orderOut(nil)
-                    rig.metalView.isPaused = true
+                    rig.setLiveActive(false, cfg: cfg)
                 }
             }
         }
@@ -411,6 +444,8 @@ final class DesktopWallpaperManager {
         if cfg.enabled {
             AudioTapEngine.shared.start()
             for rig in rigs {
+                rig.syncWebViews(enabled: true, preset: cfg.wallpaperPreset, style: cfg.style)
+                rig.setLiveActive(rig.isLiveActive, cfg: cfg)
                 rig.topFadeView.isHidden = !opaqueBg
                 rig.topFadeView.isLight = cfg.hexLightMode
                 if !opaqueBg {
@@ -430,7 +465,8 @@ final class DesktopWallpaperManager {
         } else {
             AudioTapEngine.shared.stop()
             for rig in rigs {
-                rig.metalView.isPaused = true
+                rig.setLiveActive(false, cfg: cfg)
+                rig.syncWebViews(enabled: false, preset: cfg.wallpaperPreset, style: cfg.style)
                 for shell in rig.shells {
                     shell.orderOut(nil)
                 }
@@ -456,7 +492,7 @@ final class DesktopWallpaperManager {
         let preset = cfg.wallpaperPreset
 
         for rig in rigs {
-            guard !rig.metalView.isPaused else { continue }
+            guard rig.isLiveActive else { continue }
             if !force && rig.sharedSnapshot != nil && (now - rig.lastSnapshotAt) < 5.0 {
                 continue
             }
@@ -470,8 +506,8 @@ final class DesktopWallpaperManager {
                     }
                 }
             }
-            if preset == .hexDesk {
-                rig.hexDeskWebView.captureFullFrame(maxWidth: 800) { image in
+            if preset == .hexDesk, let hexWeb = rig.hexDeskWebView {
+                hexWeb.captureFullFrame(maxWidth: 800) { image in
                     if let image {
                         apply(image)
                     } else if force, ConfigStore.shared.config.enabled, self.snapshotRetryCount < 6 {
@@ -548,10 +584,12 @@ final class DesktopWallpaperManager {
 
         let effSensitivity: Float = (cfg.wallpaperPreset == .hexDesk) ? 1.0 : Float(cfg.sensitivity)
         let snap = AudioTapEngine.shared.sampleFrame(sensitivity: effSensitivity, dt: dt)
-        for rig in rigs where !rig.metalView.isPaused {
-            rig.metalView.currentSnapshot = snap
-            rig.hexDeskWebView.update(snapshot: snap, cfg: cfg, now: now)
-            rig.subwooferWebView.update(snapshot: snap, cfg: cfg, now: now)
+        for rig in rigs where rig.isLiveActive {
+            if !rig.metalView.isPaused {
+                rig.metalView.currentSnapshot = snap
+            }
+            rig.hexDeskWebView?.update(snapshot: snap, cfg: cfg, now: now)
+            rig.subwooferWebView?.update(snapshot: snap, cfg: cfg, now: now)
             rig.overlayView.updateFrame(snapshot: snap, dt: dt, time: now)
         }
     }
