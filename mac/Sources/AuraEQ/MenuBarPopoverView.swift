@@ -215,7 +215,7 @@ private struct MusicTabView: View {
 
                 Button(music.isLoggedIn ? "切换" : "登录") {
                     onClose()
-                    music.openLoginWindow()
+                    music.openLoginWindow(clearExisting: true)
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .medium))

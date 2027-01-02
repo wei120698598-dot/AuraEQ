@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import AppKit
+import SwiftUI
 import CoreAudio
 import MediaPlayer
 import WebKit
@@ -144,8 +145,27 @@ final class QQMusicService: ObservableObject {
     private var fallbackStartAt: CFTimeInterval = 0
 
     private var loginWindow: NSWindow?
-    private var loginWebView: WKWebView?
-    private var loginTimer: Timer?
+    private var loginTask: Task<Void, Never>?
+    private var loginCookieStorage: HTTPCookieStorage?
+    private var loginSession: URLSession?
+    private var loginNoRedirectSession: URLSession?
+    private var qrModel = QQQRLoginModel()
+
+    private struct QQAuthSession: Codable {
+        var loginType: String      // "qq" or "wechat"
+        var musicId: String
+        var musicKey: String
+        var refreshKey: String
+        var refreshToken: String
+        var openId: String
+        var unionId: String
+        var keyCreatedAt: TimeInterval
+        var expiresAt: TimeInterval // unix timestamp (0 if unknown)
+    }
+
+    private var authSession: QQAuthSession?
+    private var isRefreshingAuth = false
+    private var authRefreshTimer: Timer?
 
     // CoreAudio output device / headphone jack change monitoring
     private let audioRouteQueue = DispatchQueue(label: "com.auraeq.audioRouteMonitor")
@@ -162,12 +182,21 @@ final class QQMusicService: ObservableObject {
         return dir.appendingPathComponent("playback_state.json")
     }
 
+    private static var authSessionURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AuraEQ", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("qq_auth.json")
+    }
+
     private init() {
         loadPlaybackState()
+        loadAuthSession()
         player.volume = volume
         refreshLoginState()
         setupRemoteMediaCommands()
         setupAudioRouteMonitor()
+        setupAuthRefreshTimer()
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
@@ -179,8 +208,186 @@ final class QQMusicService: ObservableObject {
             }
         }
         Task {
+            await refreshAuthTokenIfNeeded(force: false)
             await loadPlaylists()
         }
+    }
+
+    private func loadAuthSession() {
+        guard let data = try? Data(contentsOf: Self.authSessionURL),
+              let session = try? JSONDecoder().decode(QQAuthSession.self, from: data) else {
+            return
+        }
+        self.authSession = session
+    }
+
+    private func saveAuthSession(_ session: QQAuthSession?) {
+        self.authSession = session
+        guard let session else {
+            try? FileManager.default.removeItem(at: Self.authSessionURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(session) {
+            try? data.write(to: Self.authSessionURL, options: .atomic)
+        }
+    }
+
+    private func setupAuthRefreshTimer() {
+        authRefreshTimer?.invalidate()
+        authRefreshTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                await self?.refreshAuthTokenIfNeeded(force: false)
+            }
+        }
+    }
+
+    @discardableResult
+    private func persistAuthFromLoginResponse(loginType: String, reqData: [String: Any], cookies: [HTTPCookie]) -> String? {
+        let musicKey = (reqData["musickey"] as? String) ?? ""
+        let strMusicId = Self.idString(reqData["str_musicid"])
+        let musicId = strMusicId.isEmpty ? Self.idString(reqData["musicid"]) : strMusicId
+        let refreshKey = (reqData["refresh_key"] as? String) ?? (authSession?.refreshKey ?? "")
+        let refreshToken = (reqData["refresh_token"] as? String) ?? (authSession?.refreshToken ?? "")
+        let openId = (reqData["openid"] as? String) ?? (authSession?.openId ?? "")
+        let unionId = (reqData["unionid"] as? String) ?? (authSession?.unionId ?? "")
+
+        let now = Date().timeIntervalSince1970
+        let rawCreated = Double(Self.intValue(reqData["musickeyCreateTime"]))
+        let keyCreatedAt = rawCreated > 1_000_000_000 ? rawCreated : now
+        let rawExpired = Double(Self.intValue(reqData["expired_at"]))
+        let expiresAt: TimeInterval
+        if rawExpired > 1_000_000_000 {
+            expiresAt = rawExpired
+        } else if rawExpired > 0 {
+            expiresAt = keyCreatedAt + rawExpired
+        } else {
+            expiresAt = keyCreatedAt + 3 * 86400
+        }
+
+        var header = Self.buildQQCookieHeader(from: cookies)
+        var merged: [String: String] = [:]
+        for part in header.split(separator: ";") {
+            let kv = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = kv.firstIndex(of: "=") else { continue }
+            let k = String(kv[..<eq]).trimmingCharacters(in: .whitespaces)
+            let v = String(kv[kv.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty && !v.isEmpty { merged[k] = v }
+        }
+        if !musicKey.isEmpty {
+            merged["qm_keyst"] = musicKey
+            merged["qqmusic_key"] = musicKey
+        }
+        if !musicId.isEmpty && musicId != "0" && Self.extractUin(header) == "0" {
+            merged["uin"] = musicId
+        }
+        header = merged.keys.sorted().map { "\($0)=\(merged[$0]!)" }.joined(separator: "; ")
+
+        guard Self.hasAuthCookie(header) else { return nil }
+
+        let resolvedKey = !musicKey.isEmpty ? musicKey : Self.extractAuthKey(header)
+        let resolvedId = (!musicId.isEmpty && musicId != "0") ? musicId : Self.extractUin(header)
+        saveAuthSession(QQAuthSession(
+            loginType: loginType,
+            musicId: resolvedId,
+            musicKey: resolvedKey,
+            refreshKey: refreshKey,
+            refreshToken: refreshToken,
+            openId: openId,
+            unionId: unionId,
+            keyCreatedAt: keyCreatedAt,
+            expiresAt: expiresAt
+        ))
+        ConfigStore.shared.config.qqCookie = header
+        refreshLoginState()
+        return header
+    }
+
+    @discardableResult
+    func refreshAuthTokenIfNeeded(force: Bool = false) async -> Bool {
+        guard !isRefreshingAuth else { return false }
+        if authSession == nil { loadAuthSession() }
+        guard let sess = authSession, (!sess.refreshKey.isEmpty || !sess.refreshToken.isEmpty) else {
+            return false
+        }
+
+        let now = Date().timeIntervalSince1970
+        let nearExpiry = sess.expiresAt > 0 && now >= (sess.expiresAt - 12 * 3600)
+        let periodicDue = sess.keyCreatedAt > 0 && (now - sess.keyCreatedAt) >= 20 * 3600
+        guard force || nearExpiry || periodicDue else { return false }
+
+        isRefreshingAuth = true
+        defer { isRefreshingAuth = false }
+
+        let numericId = Int64(sess.musicId) ?? 0
+        let comm: [String: Any]
+        let reqModule: String
+        let reqMethod: String
+        var param: [String: Any] = [
+            "musicid": numericId,
+            "musickey": sess.musicKey,
+            "refresh_key": sess.refreshKey,
+            "refresh_token": sess.refreshToken,
+            "openid": sess.openId,
+        ]
+        if sess.loginType == "wechat" {
+            comm = ["tmeAppID": "qqmusic", "tmeLoginType": "1", "g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0]
+            reqModule = "music.login.LoginServer"
+            reqMethod = "Login"
+            param["strAppid"] = "wx48db31d50e334801"
+            param["unionid"] = sess.unionId
+            param["loginMode"] = 2
+        } else {
+            comm = ["g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0]
+            reqModule = "QQConnectLogin.LoginServer"
+            reqMethod = "QQLogin"
+            param["expired_in"] = 7776000
+            param["strAppid"] = "100497308"
+        }
+
+        let payload: [String: Any] = [
+            "comm": comm,
+            "req": ["module": reqModule, "method": reqMethod, "param": param]
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return false
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = true
+        cfg.httpCookieAcceptPolicy = .always
+        cfg.timeoutIntervalForRequest = 10
+        let tempSession = URLSession(configuration: cfg)
+        defer { tempSession.invalidateAndCancel() }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        let curCookie = ConfigStore.shared.config.qqCookie
+        if !curCookie.isEmpty {
+            req.setValue(curCookie, forHTTPHeaderField: "Cookie")
+        }
+
+        guard let (data, _) = try? await tempSession.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reqNode = json["req"] as? [String: Any] else {
+            return false
+        }
+        let code = reqNode["code"] as? Int ?? -1
+        guard code == 0, let reqData = reqNode["data"] as? [String: Any],
+              let newKey = reqData["musickey"] as? String, !newKey.isEmpty else {
+            if force && code == 1000 {
+                notice = "登录已过期，请重新扫码登录"
+            }
+            return false
+        }
+
+        let cookies = tempSession.configuration.httpCookieStorage?.cookies ?? []
+        return persistAuthFromLoginResponse(loginType: sess.loginType, reqData: reqData, cookies: cookies) != nil
     }
 
     var currentSong: QqSong? {
@@ -295,13 +502,13 @@ final class QQMusicService: ObservableObject {
         userUin = isLoggedIn ? Self.extractUin(ck) : ""
     }
 
+    private static let browserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
+
     @discardableResult
     func refreshCookiesFromStore() async -> String? {
         let header: String = await withCheckedContinuation { continuation in
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-                let qqCookies = cookies.filter { $0.domain.contains("qq.com") }
-                let joined = qqCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                continuation.resume(returning: joined)
+                continuation.resume(returning: Self.buildQQCookieHeader(from: cookies))
             }
         }
         guard Self.hasAuthCookie(header) else { return nil }
@@ -312,86 +519,653 @@ final class QQMusicService: ObservableObject {
         return header
     }
 
+    private func clearQQWebData() async {
+        let store = WKWebsiteDataStore.default()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            store.httpCookieStore.getAllCookies { cookies in
+                let qqCookies = cookies.filter { $0.domain.lowercased().contains("qq.com") }
+                guard !qqCookies.isEmpty else {
+                    continuation.resume()
+                    return
+                }
+                let group = DispatchGroup()
+                for ck in qqCookies {
+                    group.enter()
+                    store.httpCookieStore.delete(ck) { group.leave() }
+                }
+                group.notify(queue: .main) { continuation.resume() }
+            }
+        }
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let records = await store.dataRecords(ofTypes: types)
+        let qqRecords = records.filter { $0.displayName.lowercased().contains("qq.com") }
+        if !qqRecords.isEmpty {
+            await store.removeData(ofTypes: types, for: qqRecords)
+        }
+    }
+
     func logout() {
         ConfigStore.shared.config.qqCookie = ""
+        saveAuthSession(nil)
         likedMids.removeAll()
         favoritePlaylistId = nil
         refreshLoginState()
-        Task { await loadPlaylists() }
+        Task {
+            await clearQQWebData()
+            await loadPlaylists()
+        }
     }
 
-    // MARK: - 1-Click Native QR Login Window with Automatic WKHTTPCookieStore Capture
-    func openLoginWindow() {
-        if let existing = loginWindow {
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    @MainActor
+    private final class QQQRLoginModel: ObservableObject {
+        enum Method: String, CaseIterable {
+            case qq = "QQ 登录"
+            case wechat = "微信登录"
+        }
+        enum Phase: Equatable {
+            case loading
+            case waiting
+            case scanned
+            case authorizing
+            case failed(String)
+        }
+        @Published var method: Method = .qq
+        @Published var qrImage: NSImage? = nil
+        @Published var phase: Phase = .loading
+    }
+
+    private struct QQQRLoginView: View {
+        @ObservedObject var model: QQQRLoginModel
+        let onRefresh: () -> Void
+        let onSwitchMethod: (QQQRLoginModel.Method) -> Void
+
+        var body: some View {
+            VStack(spacing: 14) {
+                Text(model.method == .qq ? "QQ 扫码登录" : "微信扫码登录")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+
+                    if let img = model.qrImage {
+                        Image(nsImage: img)
+                            .interpolation(model.method == .qq ? .none : .high)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(model.method == .qq ? 14 : 6)
+                            .opacity((model.phase == .waiting || model.phase == .scanned) ? 1.0 : 0.16)
+                    }
+
+                    switch model.phase {
+                    case .loading:
+                        ProgressView()
+                            .controlSize(.regular)
+                    case .waiting:
+                        EmptyView()
+                    case .scanned:
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.black.opacity(0.68))
+                        VStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 38))
+                                .foregroundStyle(Color(red: 0.22, green: 0.85, blue: 0.56))
+                            Text("已扫码")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text("请在手机上确认")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                    case .authorizing:
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.black.opacity(0.72))
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .tint(.white)
+                            Text("正在登录…")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white)
+                        }
+                    case .failed:
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.black.opacity(0.76))
+                        Button(action: onRefresh) {
+                            VStack(spacing: 6) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 24, weight: .medium))
+                                Text("点击重试")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(width: 210, height: 210)
+
+                VStack(spacing: 5) {
+                    Text(statusText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+
+                    if case .waiting = model.phase {
+                        Button("刷新二维码", action: onRefresh)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color(red: 0.34, green: 0.84, blue: 1.0))
+                    }
+                }
+                .frame(height: 38)
+
+                // Segmented switcher: QQ / WeChat
+                HStack(spacing: 4) {
+                    ForEach(QQQRLoginModel.Method.allCases, id: \.self) { m in
+                        let selected = (model.method == m)
+                        Button {
+                            guard !selected else { return }
+                            onSwitchMethod(m)
+                        } label: {
+                            Text(m.rawValue)
+                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? .white : .white.opacity(0.58))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    selected ? Color.white.opacity(0.16) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 18)
+            .padding(.bottom, 18)
+            .frame(width: 300, height: 392)
+            .background(Color(red: 20/255, green: 22/255, blue: 28/255))
+        }
+
+        private var statusText: String {
+            switch model.phase {
+            case .loading: return "正在获取登录二维码…"
+            case .waiting:
+                return model.method == .qq ? "打开手机 QQ 扫一扫登录" : "打开微信扫一扫登录"
+            case .scanned: return "等待手机端确认授权…"
+            case .authorizing: return "正在同步账号鉴权信息…"
+            case .failed(let msg): return msg
+            }
+        }
+    }
+
+    private static func ptqrToken(_ qrsig: String) -> Int {
+        var t: Int64 = 0
+        for b in qrsig.utf8 {
+            t = (t &+ (t &<< 5) &+ Int64(b)) & 0x7fffffff
+        }
+        return Int(t)
+    }
+
+    private static func parsePtuiCB(_ body: String) -> [String] {
+        guard let start = body.range(of: "ptuiCB(")?.upperBound,
+              let end = body[start...].range(of: ")") else { return [] }
+        let inner = String(body[start..<end.lowerBound])
+        var args: [String] = []
+        var i = inner.startIndex
+        while i < inner.endIndex {
+            if inner[i] == "'" {
+                let s = inner.index(after: i)
+                if let e = inner[s...].firstIndex(of: "'") {
+                    args.append(String(inner[s..<e]))
+                    i = inner.index(after: e)
+                    continue
+                }
+            }
+            i = inner.index(after: i)
+        }
+        return args
+    }
+
+    private static func formEncode(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    private func cleanupLoginUI() {
+        loginTask?.cancel()
+        loginTask = nil
+        loginSession?.invalidateAndCancel()
+        loginSession = nil
+        loginNoRedirectSession?.invalidateAndCancel()
+        loginNoRedirectSession = nil
+        loginCookieStorage = nil
+        loginWindow?.close()
+        loginWindow = nil
+    }
+
+    private func resetLoginSessions() -> (HTTPCookieStorage, URLSession, URLSession) {
+        loginSession?.invalidateAndCancel()
+        loginNoRedirectSession?.invalidateAndCancel()
+        let cfg1 = URLSessionConfiguration.ephemeral
+        cfg1.httpShouldSetCookies = true
+        cfg1.httpCookieAcceptPolicy = .always
+        cfg1.timeoutIntervalForRequest = 10
+        let normal = URLSession(configuration: cfg1)
+        let storage = normal.configuration.httpCookieStorage ?? HTTPCookieStorage()
+
+        let cfg2 = URLSessionConfiguration.ephemeral
+        cfg2.httpCookieStorage = storage
+        cfg2.httpShouldSetCookies = true
+        cfg2.httpCookieAcceptPolicy = .always
+        cfg2.timeoutIntervalForRequest = 10
+        let noRedir = URLSession(configuration: cfg2, delegate: NoRedirectDelegate(), delegateQueue: nil)
+
+        self.loginCookieStorage = storage
+        self.loginSession = normal
+        self.loginNoRedirectSession = noRedir
+        return (storage, normal, noRedir)
+    }
+
+    // MARK: - 1-Click Pure Native QQ / WeChat QR Login Popup (zero WebKit!)
+    func openLoginWindow(clearExisting: Bool = true) {
+        if let existing = loginWindow, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
+        cleanupLoginUI()
+        qrModel = QQQRLoginModel()
+
+        let view = QQQRLoginView(
+            model: qrModel,
+            onRefresh: { [weak self] in
+                self?.startActiveLoginFlow(clearLegacyWebData: false)
+            },
+            onSwitchMethod: { [weak self] nextMethod in
+                guard let self = self else { return }
+                self.qrModel.method = nextMethod
+                self.qrModel.qrImage = nil
+                self.startActiveLoginFlow(clearLegacyWebData: false)
+            }
+        )
+        let host = NSHostingController(rootView: view)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
-            styleMask: [.titled, .closable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 392),
+            styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        win.title = "登录 QQ 音乐 — 登录成功后自动关闭"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
+        win.backgroundColor = NSColor(srgbRed: 20/255, green: 22/255, blue: 28/255, alpha: 1.0)
+        win.contentViewController = host
         win.center()
         win.isReleasedWhenClosed = false
 
-        let webCfg = WKWebViewConfiguration()
-        webCfg.websiteDataStore = .default()
-        let webView = WKWebView(frame: win.contentView!.bounds, configuration: webCfg)
-        webView.autoresizingMask = [.width, .height]
-        win.contentView?.addSubview(webView)
-
-        if let url = URL(string: "https://y.qq.com/n/ryqq/profile") {
-            webView.load(URLRequest(url: url))
-        }
-
         self.loginWindow = win
-        self.loginWebView = webView
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        loginTimer?.invalidate()
-        loginTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollLoginCookies()
-            }
+        startActiveLoginFlow(clearLegacyWebData: clearExisting)
+    }
+
+    private func startActiveLoginFlow(clearLegacyWebData: Bool) {
+        if qrModel.method == .wechat {
+            startWeChatQRLoginFlow(clearLegacyWebData: clearLegacyWebData)
+        } else {
+            startNativeQRLoginFlow(clearLegacyWebData: clearLegacyWebData)
         }
     }
 
-    private func pollLoginCookies() {
-        guard let win = loginWindow, win.isVisible, let webView = loginWebView else {
-            loginTimer?.invalidate()
-            loginTimer = nil
-            loginWindow = nil
-            loginWebView = nil
-            return
-        }
+    private static func regexFirstGroup(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges >= 2,
+              let range = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
 
-        // Native async WKHTTPCookieStore read — captures all qq.com cookies including HttpOnly qm_keyst!
-        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-            let qqCookies = cookies.filter { $0.domain.contains("qq.com") }
-            let header = qqCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-            if Self.hasAuthCookie(header) {
-                Task { @MainActor in
-                    guard let self = self else { return }
-                    ConfigStore.shared.config.qqCookie = header
-                    self.refreshLoginState()
-                    self.loginTimer?.invalidate()
-                    self.loginTimer = nil
-                    self.loginWindow?.close()
-                    self.loginWindow = nil
-                    self.loginWebView = nil
-                    await self.loadPlaylists()
+    private func startWeChatQRLoginFlow(clearLegacyWebData: Bool = false) {
+        loginTask?.cancel()
+        qrModel.phase = .loading
+
+        loginTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            if clearLegacyWebData {
+                await self.clearQQWebData()
+            }
+            guard !Task.isCancelled, self.loginWindow?.isVisible == true else { return }
+
+            let (storage, session, _) = self.resetLoginSessions()
+            let wxConnectStr = "https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D2%26surl%3Dhttps%253A%252F%252Fy.qq.com%252F&response_type=code&scope=snsapi_login&state=STATE"
+            guard let wxConnectURL = URL(string: wxConnectStr) else {
+                self.qrModel.phase = .failed("微信登录地址无效")
+                return
+            }
+
+            var pageReq = URLRequest(url: wxConnectURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            pageReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            pageReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+
+            guard let (pageData, _) = try? await session.data(for: pageReq),
+                  let html = String(data: pageData, encoding: .utf8),
+                  let uuid = Self.regexFirstGroup(#"/connect/qrcode/([A-Za-z0-9_-]+)"#, in: html),
+                  let qrImgURL = URL(string: "https://open.weixin.qq.com/connect/qrcode/\(uuid)") else {
+                guard !Task.isCancelled else { return }
+                self.qrModel.phase = .failed("获取微信二维码失败，请重试")
+                return
+            }
+
+            var imgReq = URLRequest(url: qrImgURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            imgReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            imgReq.setValue(wxConnectStr, forHTTPHeaderField: "Referer")
+
+            guard let (imgData, _) = try? await session.data(for: imgReq),
+                  let image = NSImage(data: imgData) else {
+                guard !Task.isCancelled else { return }
+                self.qrModel.phase = .failed("加载微信二维码失败，请重试")
+                return
+            }
+
+            guard !Task.isCancelled, self.loginWindow?.isVisible == true else { return }
+            self.qrModel.qrImage = image
+            self.qrModel.phase = .waiting
+
+            // Long-poll WeChat QR scan status (408 = waiting, 404 = scanned, 405 = confirmed)
+            var lastCode = "408"
+            var wxCode: String? = nil
+            while !Task.isCancelled, self.loginWindow?.isVisible == true {
+                let ts = Int(Date().timeIntervalSince1970 * 1000)
+                guard let lpURL = URL(string: "https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=\(uuid)&last=\(lastCode)&_=\(ts)") else { break }
+                var lpReq = URLRequest(url: lpURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 32)
+                lpReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+                lpReq.setValue(wxConnectStr, forHTTPHeaderField: "Referer")
+
+                do {
+                    let (lpData, _) = try await session.data(for: lpReq)
+                    guard let lpText = String(data: lpData, encoding: .utf8) else { continue }
+                    let errCode = Self.regexFirstGroup(#"wx_errcode\s*=\s*(\d+)"#, in: lpText) ?? ""
+                    let codeVal = Self.regexFirstGroup(#"wx_code\s*=\s*'([^']*)'"#, in: lpText) ?? ""
+                    switch errCode {
+                    case "408":
+                        lastCode = "408"
+                        if self.qrModel.phase != .waiting { self.qrModel.phase = .waiting }
+                    case "404":
+                        lastCode = "404"
+                        if self.qrModel.phase != .scanned { self.qrModel.phase = .scanned }
+                    case "403":
+                        self.qrModel.phase = .failed("已在手机上取消授权")
+                        return
+                    case "402", "500":
+                        self.startWeChatQRLoginFlow(clearLegacyWebData: false)
+                        return
+                    case "405":
+                        wxCode = codeVal
+                        break
+                    default:
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                    if wxCode != nil { break }
+                } catch {
+                    if let urlErr = error as? URLError, urlErr.code == .timedOut {
+                        continue // normal long-poll timeout
+                    }
+                    if Task.isCancelled { return }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
             }
+
+            guard let code = wxCode, !code.isEmpty, !Task.isCancelled else { return }
+            self.qrModel.phase = .authorizing
+
+            // Exchange wx_code using QQ Music's exact wx_redirect.html LoginServer.Login payload
+            let payload: [String: Any] = [
+                "comm": ["tmeAppID": "qqmusic", "tmeLoginType": "1", "g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0],
+                "req": [
+                    "module": "music.login.LoginServer",
+                    "method": "Login",
+                    "param": ["strAppid": "wx48db31d50e334801", "code": code]
+                ]
+            ]
+            guard let musicuURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+                  let body = try? JSONSerialization.data(withJSONObject: payload) else {
+                self.qrModel.phase = .failed("微信登录请求构造失败")
+                return
+            }
+            var loginReq = URLRequest(url: musicuURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            loginReq.httpMethod = "POST"
+            loginReq.httpBody = body
+            loginReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            loginReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            loginReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            loginReq.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+
+            guard let (loginData, _) = try? await session.data(for: loginReq),
+                  let loginJSON = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
+                  let reqNode = loginJSON["req"] as? [String: Any],
+                  (reqNode["code"] as? Int ?? -1) == 0 else {
+                guard !Task.isCancelled else { return }
+                self.qrModel.phase = .failed("换取音乐票据失败，请重试")
+                return
+            }
+
+            let reqData = (reqNode["data"] as? [String: Any]) ?? [:]
+            guard self.persistAuthFromLoginResponse(loginType: "wechat", reqData: reqData, cookies: storage.cookies ?? []) != nil else {
+                self.qrModel.phase = .failed("未收到有效音乐登录态")
+                return
+            }
+            self.cleanupLoginUI()
+            await self.loadPlaylists()
+        }
+    }
+
+    private func startNativeQRLoginFlow(clearLegacyWebData: Bool = false) {
+        loginTask?.cancel()
+        qrModel.phase = .loading
+
+        loginTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            if clearLegacyWebData {
+                await self.clearQQWebData()
+            }
+            guard !Task.isCancelled, self.loginWindow?.isVisible == true else { return }
+
+            let (storage, session, noRedir) = self.resetLoginSessions()
+            let redirectURI = "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https%3A%2F%2Fy.qq.com%2F"
+
+            // 1. Seed OAuth session & fetch official QQ QR PNG
+            let qrRand = Double.random(in: 0.0001...0.9999)
+            guard let qrURL = URL(string: "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=\(qrRand)&daid=383&pt_3rd_aid=100497308") else {
+                self.qrModel.phase = .failed("二维码地址无效")
+                return
+            }
+            var qrReq = URLRequest(url: qrURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            qrReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            qrReq.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+
+            guard let (qrData, _) = try? await session.data(for: qrReq),
+                  let image = NSImage(data: qrData) else {
+                guard !Task.isCancelled else { return }
+                self.qrModel.phase = .failed("获取二维码失败，请重试")
+                return
+            }
+            guard let qrsig = storage.cookies?.first(where: { $0.name == "qrsig" })?.value, !qrsig.isEmpty else {
+                self.qrModel.phase = .failed("未获取到 qrsig，请重试")
+                return
+            }
+
+            guard !Task.isCancelled, self.loginWindow?.isVisible == true else { return }
+            self.qrModel.qrImage = image
+            self.qrModel.phase = .waiting
+
+            let token = Self.ptqrToken(qrsig)
+
+            // 2. Poll ptqrlogin until scanned/confirmed/expired
+            var checkSigURL: URL? = nil
+            while !Task.isCancelled, self.loginWindow?.isVisible == true {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, self.loginWindow?.isVisible == true else { return }
+
+                let ms = Int(Date().timeIntervalSince1970 * 1000)
+                let pollStr = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken=\(token)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(ms)&js_ver=20102616&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&"
+                guard let pollURL = URL(string: pollStr) else { continue }
+                var pollReq = URLRequest(url: pollURL, cachePolicy: .reloadIgnoringLocalCacheData)
+                pollReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+                pollReq.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+
+                guard let (pollData, _) = try? await session.data(for: pollReq),
+                      let pollText = String(data: pollData, encoding: .utf8) else { continue }
+                let args = Self.parsePtuiCB(pollText)
+                guard !args.isEmpty else { continue }
+
+                switch args[0] {
+                case "66":
+                    if self.qrModel.phase != .waiting { self.qrModel.phase = .waiting }
+                case "67":
+                    if self.qrModel.phase != .scanned { self.qrModel.phase = .scanned }
+                case "65":
+                    // Expired -> auto-refresh
+                    self.startNativeQRLoginFlow(clearLegacyWebData: false)
+                    return
+                case "0":
+                    if args.count >= 3, let u = URL(string: args[2]) {
+                        checkSigURL = u
+                    }
+                    break
+                default:
+                    let msg = args.count >= 5 ? args[4] : "登录状态异常"
+                    self.qrModel.phase = .failed(msg)
+                    return
+                }
+                if checkSigURL != nil { break }
+            }
+
+            guard let sigURL = checkSigURL, !Task.isCancelled else { return }
+            self.qrModel.phase = .authorizing
+
+            // 3. Follow check_sig redirect chain to obtain graph.qq.com p_skey
+            var sigReq = URLRequest(url: sigURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            sigReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            sigReq.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+            _ = try? await session.data(for: sigReq)
+
+            let graphCookies = storage.cookies(for: URL(string: "https://graph.qq.com/")!) ?? []
+            let pSkey = graphCookies.first(where: { $0.name == "p_skey" && !$0.value.isEmpty })?.value
+                ?? storage.cookies?.first(where: { $0.name == "p_skey" && !$0.value.isEmpty })?.value
+                ?? ""
+            guard !pSkey.isEmpty else {
+                self.qrModel.phase = .failed("未获取到授权凭证 p_skey")
+                return
+            }
+
+            // 4. Exchange p_skey for OAuth2 authorization code (do NOT follow 302 redirect)
+            let gtk = Self.extractGtk("p_skey=\(pSkey)")
+            let authMs = Int(Date().timeIntervalSince1970 * 1000)
+            let formFields: [(String, String)] = [
+                ("response_type", "code"),
+                ("client_id", "100497308"),
+                ("redirect_uri", redirectURI),
+                ("scope", "get_user_info,get_app_friends"),
+                ("state", "state"),
+                ("switch", ""),
+                ("from_ptlogin", "1"),
+                ("src", "1"),
+                ("update_auth", "1"),
+                ("openapi", "80901010_1030"),
+                ("g_tk", "\(gtk)"),
+                ("auth_time", "\(authMs)"),
+                ("ui", UUID().uuidString.uppercased())
+            ]
+            let formBody = formFields.map { "\(Self.formEncode($0.0))=\(Self.formEncode($0.1))" }.joined(separator: "&")
+
+            guard let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize") else { return }
+            var authReq = URLRequest(url: authURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            authReq.httpMethod = "POST"
+            authReq.httpBody = formBody.data(using: .utf8)
+            authReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            authReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            authReq.setValue("https://graph.qq.com/oauth2.0/show", forHTTPHeaderField: "Referer")
+            authReq.setValue("https://graph.qq.com", forHTTPHeaderField: "Origin")
+
+            guard let (_, authResp) = try? await noRedir.data(for: authReq),
+                  let httpResp = authResp as? HTTPURLResponse,
+                  let location = httpResp.value(forHTTPHeaderField: "Location"),
+                  let locURL = URL(string: location),
+                  let code = URLComponents(url: locURL, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "code" })?.value,
+                  !code.isEmpty else {
+                guard !Task.isCancelled else { return }
+                self.qrModel.phase = .failed("OAuth 授权失败，请重试")
+                return
+            }
+
+            // 5. Call QQ Music's official wx_redirect callback endpoint to issue qm_keyst / qqmusic_key
+            let payload: [String: Any] = [
+                "comm": ["g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0],
+                "req": [
+                    "module": "QQConnectLogin.LoginServer",
+                    "method": "QQLogin",
+                    "param": ["code": code]
+                ]
+            ]
+            guard let musicuURL = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
+                  let body = try? JSONSerialization.data(withJSONObject: payload) else {
+                self.qrModel.phase = .failed("登录请求构造失败")
+                return
+            }
+            var loginReq = URLRequest(url: musicuURL, cachePolicy: .reloadIgnoringLocalCacheData)
+            loginReq.httpMethod = "POST"
+            loginReq.httpBody = body
+            loginReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            loginReq.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            loginReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            loginReq.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+
+            guard let (loginData, _) = try? await session.data(for: loginReq),
+                  let loginJSON = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
+                  let reqNode = loginJSON["req"] as? [String: Any],
+                  (reqNode["code"] as? Int ?? -1) == 0 else {
+                guard !Task.isCancelled else { return }
+                self.qrModel.phase = .failed("换取音乐票据失败，请重试")
+                return
+            }
+
+            let reqData = (reqNode["data"] as? [String: Any]) ?? [:]
+            guard self.persistAuthFromLoginResponse(loginType: "qq", reqData: reqData, cookies: storage.cookies ?? []) != nil else {
+                self.qrModel.phase = .failed("未收到有效音乐登录态")
+                return
+            }
+            self.cleanupLoginUI()
+            await self.loadPlaylists()
         }
     }
 
     // MARK: - Playlists & Search (100% Async URLSession)
     func loadPlaylists() async {
+        if !Self.hasAuthCookie(ConfigStore.shared.config.qqCookie) {
+            _ = await refreshCookiesFromStore()
+        }
         var result: [QqPlaylist] = []
         let cookie = ConfigStore.shared.config.qqCookie
 
@@ -978,7 +1752,9 @@ final class QQMusicService: ObservableObject {
         }
 
         var result = await setFavoriteSong(songId: resolvedId, songmid: song.mid, songType: resolvedType, like: shouldLike, cookie: cookie)
-        if !result.ok, let refreshedCookie = await refreshCookiesFromStore(), refreshedCookie != cookie {
+        if !result.ok, await refreshAuthTokenIfNeeded(force: true) {
+            result = await setFavoriteSong(songId: resolvedId, songmid: song.mid, songType: resolvedType, like: shouldLike, cookie: ConfigStore.shared.config.qqCookie)
+        } else if !result.ok, let refreshedCookie = await refreshCookiesFromStore(), refreshedCookie != cookie {
             result = await setFavoriteSong(songId: resolvedId, songmid: song.mid, songType: resolvedType, like: shouldLike, cookie: refreshedCookie)
         }
         guard result.ok else {
@@ -1172,7 +1948,7 @@ final class QQMusicService: ObservableObject {
         req.httpMethod = method
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
         if method == "POST", body != nil {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
@@ -1361,9 +2137,53 @@ final class QQMusicService: ObservableObject {
     }
 
     // MARK: - Static Utilities
+    static func buildQQCookieHeader(from cookies: [HTTPCookie]) -> String {
+        let now = Date()
+        var bestByName: [String: (cookie: HTTPCookie, rank: Int)] = [:]
+        for ck in cookies {
+            let val = ck.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else { continue }
+            if let exp = ck.expiresDate, exp < now { continue }
+            var dom = ck.domain.lowercased()
+            if dom.hasPrefix(".") { dom.removeFirst() }
+            let rank: Int
+            if dom == "y.qq.com" || dom.hasSuffix(".y.qq.com") {
+                rank = 2
+            } else if dom == "qq.com" {
+                rank = 1
+            } else {
+                // Exclude ptlogin2.qq.com / xui.ptlogin2.qq.com / graph.qq.com etc.
+                continue
+            }
+            if let existing = bestByName[ck.name] {
+                if rank > existing.rank {
+                    bestByName[ck.name] = (ck, rank)
+                } else if rank == existing.rank {
+                    let curExp = ck.expiresDate ?? .distantFuture
+                    let oldExp = existing.cookie.expiresDate ?? .distantFuture
+                    if curExp > oldExp {
+                        bestByName[ck.name] = (ck, rank)
+                    }
+                }
+            } else {
+                bestByName[ck.name] = (ck, rank)
+            }
+        }
+        return bestByName.keys.sorted().compactMap { name in
+            guard let ck = bestByName[name]?.cookie else { return nil }
+            return "\(name)=\(ck.value.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }.joined(separator: "; ")
+    }
+
     static func hasAuthCookie(_ cookie: String) -> Bool {
-        let l = cookie.lowercased()
-        return l.contains("qm_keyst=") || l.contains("qqmusic_key=") || l.contains("p_skey=") || l.contains("wxuin=")
+        for part in cookie.split(separator: ";") {
+            let kv = part.trimmingCharacters(in: .whitespaces)
+            for prefix in ["qm_keyst=", "qqmusic_key="] where kv.lowercased().hasPrefix(prefix) {
+                let val = kv.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty { return true }
+            }
+        }
+        return false
     }
 
     static func extractUin(_ cookie: String) -> String {
